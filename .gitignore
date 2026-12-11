@@ -1,0 +1,37 @@
+# Virtual environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Raw large gameplay recordings
+temp-files/
+*.mp4
+*.mkv
+*.avi
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# 个人配置（热键/位置/透明度），每台机器不同
+hud_config.json
+
+# 实机测试运行数据（日志/战报不入库）
+playtest/runs/
+playtest/logs/
+
+# Build artifacts
+dist/
+build/
+*.spec
+
+# 匿名贡献本地队列 / 校准包缓存
+playtest/outbox/
+data/calibration_cache.json
+cloud/*.sqlite3
+*.pem

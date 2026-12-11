@@ -1,0 +1,304 @@
+{
+  "version": "1.0",
+  "source_video": "角色,特性和物品库.mkv",
+  "avatar_size": [128, 128],
+  "characters": [
+    {
+      "id": 1,
+      "slug": "wanzhou",
+      "name": "挽昼",
+      "short_name": "挽昼",
+      "faction": "罗斯凯利法",
+      "skill_name": "高阶线索",
+      "skill_text": "个人线索选购阶段只会刷新4星及以上品质的线索。",
+      "avatar_file": "01_wanzhou.png",
+      "trigger_rounds": [1, 2, 3, 4],
+      "hard_constraints": {
+        "personal_clue_min_stars": 4
+      },
+      "game_theory_tags": ["INFO_QUALITY_HIGH", "CLUE_SHOP_FILTER"],
+      "opponent_modeling": {
+        "threat_level": "medium",
+        "archetype": "高星情报",
+        "snipe_risk": "low",
+        "threat_by_round": {},
+        "note": "全程必刷4★+个人线索，倾向打满4轮稳健算牌，很少盲目抢拍。"
+      }
+    },
+    {
+      "id": 2,
+      "slug": "lemier",
+      "name": "蕾米埃尔·丹",
+      "short_name": "蕾米埃尔",
+      "faction": "达识结社",
+      "skill_name": "品质全显",
+      "skill_text": "第4回合开始时，显示全部藏品的品质。",
+      "avatar_file": "02_lemier.png",
+      "trigger_rounds": [4],
+      "hard_constraints": {
+        "full_quality_revealed_round": 4
+      },
+      "game_theory_tags": ["R4_FULL_QUALITY", "LATE_INFO_EQUALIZER"],
+      "opponent_modeling": {
+        "threat_level": "low",
+        "archetype": "R4天眼",
+        "snipe_risk": "low",
+        "threat_by_round": {
+          "4": "high",
+          "5": "high"
+        },
+        "note": "前3回合白板绝不抢拍；若我方R3信息优势明显可评估提前抢拍卡死她，进入R4全显品质后将抹平前期信息差。"
+      }
+    },
+    {
+      "id": 3,
+      "slug": "miyabi",
+      "name": "星见 雅",
+      "short_name": "雅",
+      "faction": "对空六课",
+      "skill_name": "逐级揭示",
+      "skill_text": "第1、2、3回合开始时，依次显示全部C级、B级、A级藏品的轮廓与品质。",
+      "avatar_file": "03_miyabi.png",
+      "trigger_rounds": [1, 2, 3],
+      "hard_constraints": {
+        "exhausted_qualities_by_round": {
+          "1": [1],
+          "2": [1, 2],
+          "3": [1, 2, 3]
+        },
+        "reveal_type": "outline_and_quality"
+      },
+      "game_theory_tags": ["R1_ALL_C_EXHAUSTED", "R2_ALL_B_EXHAUSTED", "R3_ALL_A_EXHAUSTED", "HARD_TIER_PRUNING"],
+      "opponent_modeling": {
+        "threat_level": "medium",
+        "archetype": "逐级排空",
+        "snipe_risk": "low",
+        "threat_by_round": {
+          "3": "high",
+          "4": "high",
+          "5": "high"
+        },
+        "note": "R1~R2排空C/B期间不会乱抢；R3起排空C/B/A只剩S/Z进入半明牌，终局定价极准，切忌硬顶骗分红。"
+      }
+    },
+    {
+      "id": 4,
+      "slug": "vivian",
+      "name": "薇薇安·班希",
+      "short_name": "薇薇安",
+      "faction": "反舌鸟",
+      "skill_name": "线索窃取",
+      "skill_text": "第2、3回合自己的个人线索选购结束后，各随机获得一位其他玩家的一条线索结果，来源仅限个人选购或线索拍卖，不含公共线索。",
+      "avatar_file": "04_vivian.png",
+      "trigger_rounds": [2, 3],
+      "hard_constraints": {
+        "steals_random_player_clue_rounds": [2, 3]
+      },
+      "game_theory_tags": ["CLUE_STEAL_R2_R3", "INFO_LEAK_RISK"],
+      "opponent_modeling": {
+        "threat_level": "medium",
+        "archetype": "窃取跟牌",
+        "snipe_risk": "low",
+        "threat_by_round": {},
+        "note": "R2/R3个人选购后随机偷取他人1条个人或拍卖线索，越拖越赚绝不抢拍，终局需防底牌已被同步。"
+      }
+    },
+    {
+      "id": 5,
+      "slug": "kafka",
+      "name": "卡芙卡",
+      "short_name": "卡芙卡",
+      "faction": "未明界域",
+      "skill_name": "Z级检测",
+      "skill_text": "第1回合开始时，获知Z级藏品的数量。",
+      "avatar_file": "05_kafka.png",
+      "trigger_rounds": [1],
+      "hard_constraints": {
+        "known_quality_count_round": {
+          "1": [5]
+        }
+      },
+      "game_theory_tags": ["Z_COUNT_R1", "CEILING_LOCK"],
+      "opponent_modeling": {
+        "threat_level": "high",
+        "archetype": "快攻抢拍",
+        "snipe_risk": "high",
+        "threat_by_round": {},
+        "note": "R1即锁死Z级藏品总件数（最早成型），实测极易在R2~R3主动抢拍收割信息差，或虚张声势抬价做局骗分红。"
+      }
+    },
+    {
+      "id": 6,
+      "slug": "nangongyu",
+      "name": "南宫羽",
+      "short_name": "南宫羽",
+      "faction": "妄想天使",
+      "skill_name": "贵重检测",
+      "skill_text": "第1回合开始时，显示珠宝饰品类与收藏纪念类全部藏品的轮廓。",
+      "avatar_file": "06_nangongyu.png",
+      "trigger_rounds": [1],
+      "hard_constraints": {
+        "exhausted_categories_by_round": {
+          "1": [3, 5]
+        },
+        "grey_outline_allowed_categories": [3, 5],
+        "reveal_type": "outline_only"
+      },
+      "game_theory_tags": ["CAT3_CAT5_OUTLINE_R1", "GREY_BOX_CAT_RESTRICT"],
+      "opponent_modeling": {
+        "threat_level": "low",
+        "archetype": "灰框轮廓",
+        "snipe_risk": "low",
+        "threat_by_round": {},
+        "note": "仅R1一次性显示珠宝饰品与收藏纪念两类灰框轮廓（无品质、无后续成长），进攻性与终局压制力均偏低。"
+      }
+    },
+    {
+      "id": 7,
+      "slug": "pelios",
+      "name": "佩洛伊斯",
+      "short_name": "佩洛伊斯",
+      "faction": "法厄同",
+      "skill_name": "免费线索",
+      "skill_text": "第1~4回合的个人线索选购阶段，本局可累计免费额外选购3条线索；未使用次数可留至后续回合。",
+      "avatar_file": "07_pelios.png",
+      "trigger_rounds": [1, 2, 3, 4],
+      "hard_constraints": {
+        "free_personal_clues_total": 3
+      },
+      "game_theory_tags": ["FREE_CLUE_3", "LOW_SUNK_COST"],
+      "opponent_modeling": {
+        "threat_level": "medium",
+        "archetype": "零本控本",
+        "snipe_risk": "low",
+        "threat_by_round": {},
+        "note": "本局累计免费额外选购3条个人线索，沉没成本极低，残局弃牌吃25%分红容错极高。"
+      }
+    },
+    {
+      "id": 8,
+      "slug": "ellen",
+      "name": "艾莲·乔",
+      "short_name": "艾莲",
+      "faction": "维多利亚家政",
+      "skill_name": "收藏揭示",
+      "skill_text": "第1回合开始时，获知收藏纪念类藏品的总数量。第2回合开始时，显示该类全部藏品的轮廓。第3回合开始时，显示该类全部藏品的品质与品类信息。第4回合开始时，随机显示该类三分之一藏品的完整信息。",
+      "avatar_file": "08_ellen.png",
+      "trigger_rounds": [1, 2, 3, 4],
+      "hard_constraints": {
+        "known_category_count_round": {
+          "1": [5]
+        },
+        "exhausted_categories_by_round": {
+          "2": [5]
+        },
+        "r4_full_reveal_fraction_cat5": 0.3333
+      },
+      "game_theory_tags": ["CAT5_COUNT_R1", "CAT5_EXHAUSTED_R2", "CAT5_R4_FULL_1_3"],
+      "opponent_modeling": {
+        "threat_level": "medium",
+        "archetype": "收藏专精",
+        "snipe_risk": "low",
+        "threat_by_round": {
+          "4": "high",
+          "5": "high"
+        },
+        "note": "围绕高价收藏纪念类四轮渐进解锁，前期不具备掀桌能力，R4解锁1/3完整收藏品后高价区间估价精准。"
+      }
+    },
+    {
+      "id": 9,
+      "slug": "severian",
+      "name": "赛维里安·洛威尔",
+      "short_name": "赛维里安",
+      "faction": "治安局",
+      "skill_name": "额外揭示",
+      "skill_text": "每次拍得线索时，额外随机显示2件藏品的完整信息。",
+      "avatar_file": "09_severian.png",
+      "trigger_rounds": [1, 2, 3, 4],
+      "hard_constraints": {
+        "clue_auction_win_bonus_full_items": 2
+      },
+      "game_theory_tags": ["AUCTION_WIN_2_FULL", "CLUE_AUCTION_PRIORITY"],
+      "opponent_modeling": {
+        "threat_level": "high",
+        "archetype": "以拍养拍",
+        "snipe_risk": "medium",
+        "threat_by_round": {},
+        "note": "每次拍得线索额外附赠2件完整藏品；线索拍卖阶段进攻性极强，连拍得手后中后期压制力大。"
+      }
+    },
+    {
+      "id": 10,
+      "slug": "yeshunguang",
+      "name": "叶瞬光",
+      "short_name": "叶瞬光",
+      "faction": "云岿山",
+      "skill_name": "品类揭示",
+      "skill_text": "第1、2、3回合开始时，各随机选择1种品类，显示该品类全部藏品的轮廓与品质，并告知所选品类。三次选择的品类不重复。",
+      "avatar_file": "10_yeshunguang.png",
+      "trigger_rounds": [1, 2, 3],
+      "hard_constraints": {
+        "exhausts_one_random_category_per_round": [1, 2, 3],
+        "reveal_type": "outline_and_quality"
+      },
+      "game_theory_tags": ["CAT_EXHAUSTED_3_ROUNDS", "HARD_CATEGORY_PRUNING"],
+      "opponent_modeling": {
+        "threat_level": "medium",
+        "archetype": "品类排空",
+        "snipe_risk": "low",
+        "threat_by_round": {},
+        "note": "R1~R3逐轮排空1个随机品类（三次不重复），无抢拍加成，属于平稳推进型稳健对手。"
+      }
+    },
+    {
+      "id": 11,
+      "slug": "fioni",
+      "name": "菲欧妮·蕾法爱菈",
+      "short_name": "菲欧妮",
+      "faction": "坎卜斯黑枝",
+      "skill_name": "额外线索",
+      "skill_text": "第1回合个人线索选购阶段，可额外购买1条线索，仍需支付费用。第2~4回合成功发起抢拍时，除基础奖励外，额外获得2条随机线索。",
+      "avatar_file": "11_fioni.png",
+      "trigger_rounds": [1, 2, 3, 4],
+      "hard_constraints": {
+        "r1_extra_buy": 1,
+        "snipe_bonus_clues": 2
+      },
+      "game_theory_tags": ["EXTRA_BUY_R1", "SNIPE_BONUS_2_CLUES", "HIGH_SNIPE_THREAT"],
+      "opponent_modeling": {
+        "threat_level": "very_high",
+        "archetype": "抢拍掀桌",
+        "snipe_risk": "very_high",
+        "threat_by_round": {},
+        "note": "R1多买1条线索，R2~R4成功抢拍额外白拿2条随机线索；头号抢拍掀桌高危角色，R2起需高度警惕截断。"
+      }
+    },
+    {
+      "id": 12,
+      "slug": "nicole",
+      "name": "妮可·德马拉",
+      "short_name": "妮可",
+      "faction": "狡兔屋",
+      "skill_name": "轮廓透视",
+      "skill_text": "第1、2回合开始时，各随机选择1种品类，显示该品类全部藏品的品质与品类信息。第4回合开始时，显示所有品质已知藏品的轮廓。",
+      "avatar_file": "12_nicole.png",
+      "trigger_rounds": [1, 2, 4],
+      "hard_constraints": {
+        "r1_r2_random_category_quality_only": [1, 2],
+        "r4_known_quality_full_outline": true
+      },
+      "game_theory_tags": ["R1_R2_CAT_Q_ONLY", "R4_KNOWN_Q_OUTLINE"],
+      "opponent_modeling": {
+        "threat_level": "low",
+        "archetype": "R4定型",
+        "snipe_risk": "low",
+        "threat_by_round": {
+          "4": "medium",
+          "5": "medium"
+        },
+        "note": "R1/R2仅给随机品类虚线品质锚点，R4将所有已知品质藏品补齐精确轮廓，前期压迫感低。"
+      }
+    }
+  ]
+}

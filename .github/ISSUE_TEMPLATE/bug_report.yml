@@ -1,0 +1,41 @@
+name: 问题反馈 / 识别与估值异常
+description: 反馈识别错误、估值偏差、界面 Bug 或附带控制盒导出的脱敏报告包
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！建议优先使用控制台底部的「**打包脱敏报告并复制模板**」按钮生成 `.zip`（已自动剥离 `winner_name` 昵称），再将环境摘要贴在下方并拖入 `.zip` 附件。
+  - type: input
+    id: version
+    attributes:
+      label: 客户端版本与显示器环境
+      description: 例如 v0.5.0-alpha 绿色版 / 1920x1080 缩放 100%（若已复制控制盒模板可直接贴在下方）
+      placeholder: "v0.5.0-alpha / 1920x1080 100%"
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 问题发生在哪个阶段？
+      options:
+        - 匹配确认屏（角色识别）
+        - R1~R4 线索购买 / 公共线索 / 线索拍卖
+        - 最终拍卖（排名 / 领先者出价 / 按钮路径）
+        - 结算页（盲盒总价 / 品质盘点）
+        - 桌面控制盒 / 悬浮 HUD / 启动异常
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 实际现象与预期行为
+      description: 请简述实际发生了什么，以及你认为应该是什么行为（可顺便粘贴控制盒复制的摘要）。
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 脱敏报告附件 / 截图（可拖拽 .zip 或图片到此）
+      description: ⚠️ 公开 Issue 所有人可见：若手动粘贴截图或 settlements.jsonl，请注意遮挡或删去自己及路人的游戏昵称。

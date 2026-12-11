@@ -1,0 +1,434 @@
+"""Off-screen Pillow RGBA renderer for the 3-row tactical floating HUD."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from PIL import Image, ImageDraw, ImageFont
+
+BASE_WIDTH = 356
+BASE_HEIGHT = 102
+
+_Q_LABELS = {1: "C", 2: "B", 3: "A", 4: "S", 5: "Z"}
+_ACTION_LABELS = {
+    "raise": "加价",
+    "hold": "保持领先",
+    "abandon": "放弃加价",
+    "buy": "买线索",
+    "skip": "不买",
+    "bid": "拍线索",
+    "pass": "不拍",
+    "locked": "锁仓",
+}
+
+_FONT_CACHE: Dict[Tuple[bool, int], ImageFont.ImageFont] = {}
+
+
+def _load_font(bold: bool, size: int) -> ImageFont.ImageFont:
+    key = (bold, max(8, int(size)))
+    cached = _FONT_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    candidates = (
+        [
+            r"C:\Windows\Fonts\msyhbd.ttc",
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\simhei.ttf",
+        ]
+        if bold
+        else [
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\simhei.ttf",
+            r"C:\Windows\Fonts\segoeui.ttf",
+        ]
+    )
+    font: Optional[ImageFont.ImageFont] = None
+    for path in candidates:
+        if Path(path).exists():
+            try:
+                font = ImageFont.truetype(path, key[1])
+                break
+            except Exception:
+                continue
+    if font is None:
+        font = ImageFont.load_default()
+    _FONT_CACHE[key] = font
+    return font
+
+
+def wan(n: Any) -> str:
+    if n is None:
+        return "--"
+    try:
+        val = float(n)
+    except (TypeError, ValueError):
+        return "--"
+    if not math.isfinite(val):
+        return "--"
+    sign = "-" if val < 0 else ""
+    a = abs(val)
+    if a >= 100_000_000:
+        return f"{sign}{a / 100_000_000:.2f}亿"
+    if a >= 10_000:
+        return f"{sign}{a / 10_000:.1f}万"
+    return f"{int(round(val)):,}"
+
+
+def wan_short(n: Any) -> str:
+    if n is None:
+        return "--"
+    try:
+        val = float(n)
+    except (TypeError, ValueError):
+        return "--"
+    if not math.isfinite(val):
+        return "--"
+    sign = "-" if val < 0 else ""
+    a = abs(val)
+    if a >= 100_000_000:
+        return f"{sign}{a / 100_000_000:.1f}亿"
+    if a >= 10_000:
+        return f"{sign}{int(round(a / 10_000))}万"
+    return str(int(round(val)))
+
+
+def _is_debrief(st: Dict[str, Any]) -> bool:
+    return bool(
+        st
+        and st.get("debrief")
+        and (st.get("screen_type") == "debrief" or st.get("phase") == "结算")
+    )
+
+
+def _fit_text(
+    draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_w: int
+) -> str:
+    if max_w <= 6 or not text:
+        return ""
+    if draw.textlength(text, font=font) <= max_w:
+        return text
+    ell = "…"
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if draw.textlength(text[:mid] + ell, font=font) <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return (text[:lo] + ell) if lo > 0 else ""
+
+
+def _build_action(
+    st: Dict[str, Any],
+    advice: Optional[Dict[str, Any]],
+    cap: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, str, str, str]:
+    """Return ``(tone, tag, text, tail)`` where tone is good|bad|warn|idle."""
+    cap = cap or {}
+    if _is_debrief(st):
+        db = st["debrief"]
+        tag = "落槌" if db.get("outcome") == "won" else "结算"
+        head = "BID WON" if db.get("outcome") == "won" else "BID LOST"
+        winner = db.get("winner_name") or "获拍者"
+        cost = db.get("winner_cost")
+        text = f"{head} · {winner}" + (f" 以 {wan_short(cost)} 竞得" if cost else "")
+        tail = "已写入结算记录" if db.get("is_complete") else "结算识别中"
+        return ("idle", tag, text, tail)
+
+    # Surface the capture state before stale/empty advice: an idle HUD with no
+    # frames is indistinguishable from a broken predictor otherwise.
+    last_error = cap.get("last_error")
+    if last_error:
+        return ("warn", "捕获异常", str(last_error), "")
+    if "running" in cap and not cap.get("running"):
+        return ("warn", "未捕获", "请点击控制盒「开始持续捕获」", "")
+    if not st.get("in_auction"):
+        return ("idle", "监控中", "等待进入拍卖界面", "")
+
+    if not advice:
+        return ("idle", "观望", "当前阶段无操作建议", "")
+
+    snipe = advice.get("snipe") or {}
+    if snipe and "抢拍" in str(st.get("phase") or ""):
+        label = str(snipe.get("label") or "抢拍评估")
+        prob = snipe.get("success_probability")
+        tail = f"成本 {wan_short(snipe.get('cost'))}"
+        if prob is not None:
+            tail += f" · 成功率 {round(float(prob) * 100)}%"
+        return (
+            str(snipe.get("tone") or "warn"),
+            label,
+            str(snipe.get("reason_short") or snipe.get("reason") or ""),
+            tail,
+        )
+
+    fb = advice.get("final_bid") or {}
+    fb_act = fb.get("action")
+    if fb_act and fb_act != "wait":
+        target = f"目标 {wan(fb.get('target_bid'))}" if fb.get("target_bid") is not None else ""
+        rem = fb.get("remaining_bids")
+        quota = f" · 余{rem}/{fb.get('max_bids', 5)}" if rem is not None else ""
+        tone = "bad" if fb_act == "abandon" else "good"
+        return (
+            tone,
+            _ACTION_LABELS.get(fb_act, str(fb_act)),
+            str(fb.get("instruction") or fb.get("reason") or ""),
+            f"{target}{quota}".strip(),
+        )
+
+    ca = advice.get("clue_auction") or {}
+    ca_act = ca.get("action")
+    if ca_act in ("bid", "pass", "locked"):
+        card = f" #{ca['card_index']}" if ca.get("card_index") is not None else ""
+        tail = (
+            f"现{wan_short(ca.get('current_bid'))}/WTP {wan_short(ca.get('max_wtp'))}"
+            if ca_act == "bid"
+            else ""
+        )
+        tone = "good" if ca_act == "bid" else ("warn" if ca_act == "locked" else "bad")
+        tag = ("拍线索" if ca_act == "bid" else _ACTION_LABELS[ca_act]) + card
+        return (tone, tag, str(ca.get("reason") or ""), tail)
+
+    cb = advice.get("clue_buy") or {}
+    cb_act = cb.get("action")
+    if cb_act in ("buy", "skip"):
+        card = f" #{cb['card_index']}" if cb.get("card_index") is not None else ""
+        tail = f"净+{wan_short(cb.get('net_gain'))}" if cb.get("net_gain") is not None else ""
+        tone = "good" if cb_act == "buy" else "bad"
+        return (tone, _ACTION_LABELS[cb_act] + card, str(cb.get("reason") or ""), tail)
+
+    return ("idle", "观望", "当前阶段无操作建议", "")
+
+
+def render_hud_image(
+    payload: Dict[str, Any],
+    *,
+    scale: float = 1.0,
+    capture_excluded: bool = True,
+    click_through: bool = True,
+) -> Image.Image:
+    """Render the 3-row HUD as a transparent-ready RGBA image."""
+    s = max(0.75, min(2.5, float(scale or 1.0)))
+    w = int(round(BASE_WIDTH * s))
+    h = int(round(BASE_HEIGHT * s))
+
+    def px(v: float) -> int:
+        return int(round(v * s))
+
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    border_col = (
+        (239, 68, 68, 240)
+        if not capture_excluded
+        else ((240, 180, 41, 210) if not click_through else (43, 49, 57, 240))
+    )
+    draw.rounded_rectangle(
+        (0, 0, w - 1, h - 1),
+        radius=px(6),
+        fill=(12, 15, 19, 242),
+        outline=border_col,
+        width=max(1, px(1)),
+    )
+
+    row1_h = px(30)
+    row2_h = px(44)
+    draw.rectangle((1, 1, w - 2, row1_h), fill=(240, 180, 41, 12))
+    draw.line((1, row1_h, w - 2, row1_h), fill=(36, 42, 49, 255), width=1)
+    draw.line((1, row1_h + row2_h, w - 2, row1_h + row2_h), fill=(36, 42, 49, 255), width=1)
+
+    st = payload.get("state") or {}
+    pred = payload.get("prediction")
+    cap = payload.get("capture") or {}
+    advice = payload.get("advice")
+    meta = payload.get("meta") or {}
+
+    f_grip = _load_font(True, px(11))
+    f_venue = _load_font(True, px(9.5))
+    f_phase = _load_font(True, px(10))
+    f_alert = _load_font(False, px(9.5))
+    f_lbl = _load_font(False, px(8))
+    f_val = _load_font(True, px(12.5))
+    f_val_dim = _load_font(True, px(11))
+    f_intel = _load_font(False, px(8.5))
+    f_tag = _load_font(True, px(9.5))
+    f_act = _load_font(False, px(10))
+
+    # ---------- Row 1 ----------
+    x = px(8)
+    draw.text((x, px(7)), "⠿", font=f_grip, fill=(240, 180, 41, 200))
+    x += px(14)
+
+    dot_col = (
+        (239, 68, 68, 255)
+        if not capture_excluded
+        else (
+            (240, 180, 41, 255)
+            if st.get("in_auction")
+            else ((61, 220, 132, 255) if cap.get("running") else (85, 96, 112, 255))
+        )
+    )
+    dot_r = max(2, px(2.8))
+    cy1 = row1_h // 2
+    draw.ellipse((x, cy1 - dot_r, x + dot_r * 2, cy1 + dot_r), fill=dot_col)
+    x += dot_r * 2 + px(6)
+
+    venues = {v.get("id"): v.get("name") for v in meta.get("venues") or [] if isinstance(v, dict)}
+    cur_venue = meta.get("venue") or st.get("venue") or ""
+    venue_name = (
+        ((advice or {}).get("venue") or {}).get("name")
+        or venues.get(cur_venue)
+        or "—"
+    )
+    vw = int(draw.textlength(venue_name, font=f_venue)) + px(10)
+    draw.rounded_rectangle(
+        (x, px(6), x + vw, row1_h - px(6)),
+        radius=px(2),
+        fill=(240, 180, 41, 22),
+        outline=(240, 180, 41, 100),
+        width=1,
+    )
+    draw.text((x + px(5), px(8)), venue_name, font=f_venue, fill=(240, 180, 41, 255))
+    x += vw + px(6)
+
+    banner = (advice or {}).get("phase_banner")
+    if banner:
+        parts = str(banner).split("｜")
+        if len(parts) > 1:
+            parts.pop(0)
+        phase_text = "｜".join(parts)
+    else:
+        if st.get("in_auction"):
+            phase_text = f"R{st.get('round_num') or '?'} · {st.get('phase') or st.get('screen_type') or ''}"
+        elif st.get("screen_type") == "matching_confirm":
+            phase_text = "匹配确认"
+        elif st.get("screen_type") == "debrief":
+            phase_text = "本局结算"
+        else:
+            phase_text = "监控中" if cap.get("running") else "待机"
+        if st.get("countdown_sec") is not None:
+            phase_text += f" · {int(round(float(st['countdown_sec'])))}s"
+
+    alerts: List[str] = (advice or {}).get("alerts") or []
+    alert_text = f"⚠ {alerts[0]}" if alerts else ""
+    alert_max_w = px(118) if alert_text else 0
+    alert_fit = _fit_text(draw, alert_text, f_alert, alert_max_w)
+    alert_w = int(draw.textlength(alert_fit, font=f_alert)) if alert_fit else 0
+    phase_fit = _fit_text(draw, phase_text, f_phase, w - x - alert_w - px(14))
+    draw.text((x, px(8)), phase_fit, font=f_phase, fill=(199, 208, 219, 255))
+    if alert_fit:
+        draw.text((w - alert_w - px(8), px(8)), alert_fit, font=f_alert, fill=(251, 191, 36, 255))
+
+    # ---------- Row 2 ----------
+    y2 = row1_h + px(4)
+    intel_w = px(92)
+    metrics_w = w - px(16) - intel_w
+    col_w = metrics_w // 4
+
+    debrief_mode = _is_debrief(st)
+    if debrief_mode:
+        db = st["debrief"]
+        counts = db.get("quality_counts") or {}
+        vals = [int(counts.get(str(q), counts.get(q, 0)) or 0) for q in (1, 2, 3, 4, 5)]
+        total_cnt = sum(vals)
+        profit = db.get("winner_profit")
+        p_col = (239, 68, 68, 255) if (profit is not None and profit < 0) else (61, 220, 132, 255)
+        cols = [
+            ("实际总价值", wan(db.get("box_value")), (240, 180, 41, 255), f_val),
+            ("获拍者开销", wan(db.get("winner_cost")), (125, 211, 252, 255), f_val),
+            ("获拍者净利", wan(profit), p_col, f_val),
+            ("品质 C/B/A/S/Z", "·".join(map(str, vals)) if total_cnt > 0 else "未识别", (154, 166, 180, 255), f_val_dim),
+        ]
+    else:
+        cl = st.get("clues") or {}
+        rmin, rmax = cl.get("ref_min"), cl.get("ref_max")
+        if rmin is not None and rmax is not None:
+            ref_txt = f"{wan_short(rmin)}~{wan_short(rmax)}"
+        elif rmin is not None:
+            ref_txt = f"≥{wan_short(rmin)}"
+        elif rmax is not None:
+            ref_txt = f"≤{wan_short(rmax)}"
+        else:
+            ref_txt = "--"
+        cols = [
+            ("期望总价值", wan(pred["expected_total"]) if pred else "--", (240, 180, 41, 255), f_val),
+            ("P25 ~ P75", f"{wan_short(pred['p25'])}~{wan_short(pred['p75'])}" if pred else "--", (125, 211, 252, 255), f_val),
+            ("建议上限", wan(pred["recommended_bid_fair"]) if pred else "--", (61, 220, 132, 255), f_val),
+            ("整盒参考区间", ref_txt, (154, 166, 180, 255), f_val_dim),
+        ]
+
+    for idx, (k_txt, v_txt, v_col, v_font) in enumerate(cols):
+        cx = px(8) + idx * col_w
+        if idx > 0:
+            draw.line((cx, row1_h + px(5), cx, row1_h + row2_h - px(5)), fill=(36, 42, 49, 255), width=1)
+        pad_l = px(6) if idx > 0 else 0
+        k_fit = _fit_text(draw, k_txt, f_lbl, col_w - pad_l - px(3))
+        v_fit = _fit_text(draw, v_txt, v_font, col_w - pad_l - px(3))
+        draw.text((cx + pad_l, y2), k_fit, font=f_lbl, fill=(111, 123, 138, 255))
+        draw.text((cx + pad_l, y2 + px(13)), v_fit, font=v_font, fill=v_col)
+
+    ix = px(8) + 4 * col_w
+    draw.line((ix, row1_h + px(5), ix, row1_h + row2_h - px(5)), fill=(36, 42, 49, 255), width=1)
+    if cap.get("last_error"):
+        err_fit = _fit_text(draw, "⚠ " + str(cap["last_error"]), f_intel, intel_w - px(8))
+        draw.text((ix + px(6), y2 + px(7)), err_fit, font=f_intel, fill=(251, 191, 36, 255))
+    elif debrief_mode:
+        db = st["debrief"]
+        counts = db.get("quality_counts") or {}
+        total_cnt = sum(int(counts.get(str(q), counts.get(q, 0)) or 0) for q in (1, 2, 3, 4, 5))
+        conf = db.get("quality_counts_confidence")
+        conf_txt = (
+            "✓ 与盘面一致"
+            if conf == "high"
+            else ("⚠ 不一致仅参考" if conf == "low" else ("置信度未知" if total_cnt > 0 else "⚠ 盘点失败"))
+        )
+        i_col = (251, 191, 36, 255) if (conf == "low" or total_cnt == 0) else (147, 161, 179, 255)
+        draw.text((ix + px(6), y2 + px(2)), _fit_text(draw, f"品质盘点 {total_cnt}件" if total_cnt > 0 else "品质盘点 --", f_intel, intel_w - px(8)), font=f_intel, fill=(214, 222, 232, 255))
+        draw.text((ix + px(6), y2 + px(16)), _fit_text(draw, conf_txt, f_intel, intel_w - px(8)), font=f_intel, fill=i_col)
+    else:
+        n_items = len(st.get("board_items") or [])
+        cl = st.get("clues") or {}
+        n_clue = (
+            len(cl.get("by_quality") or {})
+            + len(cl.get("by_category") or {})
+            + len(cl.get("by_cell_size") or {})
+            + (1 if cl.get("total_items") is not None else 0)
+        )
+        kr = f"{wan_short(pred['known_min'])}~{wan_short(pred['known_max'])}" if pred else "--"
+        draw.text((ix + px(6), y2 + px(2)), _fit_text(draw, f"已露 {n_items} · 线索 {n_clue}", f_intel, intel_w - px(8)), font=f_intel, fill=(214, 222, 232, 255))
+        draw.text((ix + px(6), y2 + px(16)), _fit_text(draw, f"明牌 {kr}", f_intel, intel_w - px(8)), font=f_intel, fill=(147, 161, 179, 255))
+
+    # ---------- Row 3 ----------
+    y3 = row1_h + row2_h
+    tone, tag_txt, act_txt, tail_txt = _build_action(st, advice, cap)
+    tone_colors = {
+        "good": ((61, 220, 132, 255), (61, 220, 132, 36), (61, 220, 132, 110)),
+        "bad": ((239, 68, 68, 255), (239, 68, 68, 36), (239, 68, 68, 110)),
+        "warn": ((251, 191, 36, 255), (251, 191, 36, 36), (251, 191, 36, 110)),
+        "idle": ((154, 166, 180, 255), (148, 163, 184, 28), (148, 163, 184, 70)),
+    }
+    fg_c, bg_c, bd_c = tone_colors.get(tone, tone_colors["idle"])
+
+    tx = px(8)
+    tw = int(draw.textlength(tag_txt, font=f_tag)) + px(10)
+    draw.rounded_rectangle(
+        (tx, y3 + px(5), tx + tw, h - px(5)),
+        radius=px(2),
+        fill=bg_c,
+        outline=bd_c,
+        width=1,
+    )
+    draw.text((tx + px(5), y3 + px(7)), tag_txt, font=f_tag, fill=fg_c)
+    tx += tw + px(6)
+
+    tail_fit = _fit_text(draw, tail_txt, f_alert, px(120))
+    tail_w = int(draw.textlength(tail_fit, font=f_alert)) if tail_fit else 0
+    act_fit = _fit_text(draw, act_txt, f_act, w - tx - tail_w - px(14))
+    draw.text((tx, y3 + px(6)), act_fit, font=f_act, fill=(232, 238, 245, 255))
+    if tail_fit:
+        draw.text((w - tail_w - px(8), y3 + px(7)), tail_fit, font=f_alert, fill=(147, 161, 179, 255))
+
+    return img

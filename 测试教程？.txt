@@ -1,0 +1,24 @@
+Analyzed README.md:L1-81
+
+按下面 3 步就能直接开始实机收集（`.venv` 你前面已经配好了，不需要再装任何东西）：
+
+### 1. 启动测试收集器
+- **普通打测试（推荐，防遮挡）**：直接双击 [playtest/启动测试收集.bat](file:///E:/zzzpredictor/zzz-auction-predictor/playtest/%E5%90%AF%E5%8A%A8%E6%B5%8B%E8%AF%95%E6%94%B6%E9%9B%86.bat)  
+  - HUD 默认对截屏/录屏不可见，**怎么摆都不会挡识别**，直接正常玩就行。
+- **需要把 HUD 一起录进视频/OBS 时**：双击 [playtest/启动测试收集_录屏可见.bat](file:///E:/zzzpredictor/zzz-auction-predictor/playtest/%E5%90%AF%E5%8A%A8%E6%B5%8B%E8%AF%95%E6%94%B6%E9%9B%86_%E5%BD%95%E5%B1%8F%E5%8F%AF%E8%20%81.bat)  
+  - 把悬浮窗拖到盘面识别区外侧（双屏拖到副屏，单屏全屏 1080p 可放左侧空白约 `x=250, y=250`，不要盖住左侧玩家栏、顶部状态、中间 12×10 格、右侧线索卡和底部出价/结算区）。
+
+### 2. 正常开打绝区零「拍卖大亨」
+- 建议从**匹配确认页或 R1 开始**，一直打完看到**结算界面底部出现其余玩家盈亏**后再点离开，这样系统会自动把整局每回合轨迹 + 最终结算真值写进同一条记录。
+- 常用热键：`Ctrl+Alt+P` 鼠标穿透、`Ctrl+Alt+H` 隐藏/显示、`Ctrl+Alt+X` 切换截图可见性、`Ctrl+Alt+↑/↓` 调透明度。
+
+### 3. 打完几局后看数据与日志
+- **战报数据**：自动保存在 `playtest/runs/settlements.jsonl`
+- **终端完整日志**：自动保存在 `playtest/logs/run_YYYYMMDD_HHMMSS.log`
+- **一键统计分析**：在仓库根目录运行：
+  ```powershell
+  .\.venv\Scripts\python.exe playtest\analyze_playtest.py
+  ```
+  就会直接输出估值 MAE / MAPE、分场馆统计、角色置信度和异常局清单。
+
+*(注：`playtest/runs/` 和 `playtest/logs/` 都已被 `.gitignore` 忽略，放心测试不会弄脏仓库。)*

@@ -1,0 +1,127 @@
+SCOPE AND ATTRIBUTION NOTICE
+============================
+
+1. Original Software (EmersonCh1458):
+   All source code, decision models, vision pipeline, simulator, tests, and
+   documentation in this repository (`zzz-bidking-advisor`) authored by
+   EmersonCh1458 are licensed under the PolyForm Noncommercial License 1.0.0
+   below.
+
+2. Third-Party Game Assets Exclusion:
+   All game art, icons, sprites, portraits, and collectible metadata under
+   `data/templates/`, `data/sprites/`, `data/characters/`, and
+   `data/bidking_collectibles.json` belong to HoYoverse / miHoYo and are
+   excluded from this license. They are included strictly for local personal,
+   noncommercial technical research and visual compatibility.
+
+3. Anti-Automation & Terms of Service Notice:
+   This software is strictly an offline, read-only screen analysis and
+   probability advisory tool with zero outbound network requests. Any
+   modification or redistribution that adds automated input injection, memory
+   reading, game client tampering, telemetry harvesting, or commercial
+   profiteering is not endorsed and falls outside any permission granted
+   herein.
+
+--------------------------------------------------------------------------------
+
+PolyForm Noncommercial License 1.0.0
+====================================
+
+https://polyformproject.org/licenses/noncommercial/1.0.0
+
+Acceptance
+----------
+
+In order to get any license under these terms, you must agree to them as both
+strict obligations and conditions to all your licenses.
+
+Copyright License
+-----------------
+
+The licensor grants you a copyright license for the software to do everything you
+might do with the software that would otherwise infringe the licensor's copyright
+in it for any permitted purpose. However, you may only distribute the software
+according to Source Code License and Object Code License below, and only if you
+follow Distribution Rules below.
+
+Patent License
+--------------
+
+The licensor grants you a patent license for the software that covers patent
+claims the licensor can license, or becomes able to license, that you would
+infringe by using the software.
+
+Noncommercial Purposes
+----------------------
+
+You may use the software for any noncommercial purpose.
+
+Personal Uses
+-------------
+
+Personal use for research, experiment, and testing for the benefit of public
+knowledge, personal study, private entertainment, hobby projects, amateur
+pursuits, or religious observance, without any anticipated commercial
+application, is use for a noncommercial purpose.
+
+Noncommercial Organizations
+---------------------------
+
+Use by any charitable organization, educational institution, public research
+organization, public safety or health organization, environmental protection
+organization, or government institution is use for a noncommercial purpose.
+
+Source Code License
+-------------------
+
+You may distribute the software in source code form only if you give every
+recipient a copy of this license with the software.
+
+Object Code License
+-------------------
+
+You may distribute the software in object code form only if you give every
+recipient a copy of this license with the software, and either:
+
+- give every recipient a copy of the source code for the version you distribute,
+  or
+- tell every recipient how to get the source code for the version you distribute
+  for free, or for no more than your reasonable cost of physically distributing
+  it, on a medium customarily used for software exchange.
+
+Distribution Rules
+------------------
+
+You must ensure that everyone who gets a copy of any part of the software from
+you, with or without changes, also gets the text of this license.
+
+If you modify the software, you must include a prominent notice in the modified
+files stating that you modified them.
+
+You must not remove or obscure any copyright, patent, trademark, or attribution
+notices in the software.
+
+Notices
+-------
+
+You must ensure that everyone who gets a copy of any part of the software from
+you, with or without changes, also gets the text of this license and the
+scope/attribution notice above.
+
+No Liability
+------------
+
+As far as the law allows, the software comes as is, without any warranty or
+condition, and the licensor will not be liable to you for any damages arising
+out of these terms or the use or nature of the software, under any kind of legal
+claim.
+
+Definitions
+-----------
+
+- "The software" means the original code and documentation authored by the
+  licensor in this repository, excluding upstream baseline code and third-party
+  game assets as noted in the Scope and Attribution Notice above.
+- "You" means the individual or entity agreeing to these terms.
+- "The licensor" means EmersonCh1458 and contributors to the original additions
+  in this repository.

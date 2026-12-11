@@ -1,0 +1,42 @@
+name: Build Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+
+      - name: Install dependencies
+        run: |
+          uv venv --python 3.11 .venv
+          uv sync --frozen
+          uv pip install pyinstaller --python .venv\Scripts\python.exe
+
+      - name: Run tests
+        run: |
+          .venv\Scripts\python.exe -m unittest discover -s tests
+          .venv\Scripts\python.exe -m pytest -q
+
+      - name: Build portable package
+        run: powershell -ExecutionPolicy Bypass -File packaging\build_release.ps1
+
+      - name: Upload Release Asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/ZZZ-Bidking-Advisor-v*-win64.zip

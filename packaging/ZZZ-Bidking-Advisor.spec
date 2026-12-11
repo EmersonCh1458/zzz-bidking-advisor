@@ -1,0 +1,76 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller spec for ZZZ Bidking Advisor.
+
+Run via packaging/build_release.ps1.  The ONNX models are listed in datas so
+a --onefile build still finds them inside sys._MEIPASS; the release script
+additionally copies the full data/ tree beside the executable for --onedir.
+"""
+from pathlib import Path
+
+from PyInstaller.utils.hooks import collect_all
+
+ROOT = Path(SPECPATH).resolve().parent
+MODELS = ROOT / "data" / "models"
+STATIC = ROOT / "src" / "zzz_auction" / "static"
+
+datas = [
+    (str(STATIC), "zzz_auction/static"),
+    (str(MODELS / "jev_student_int8.onnx"), "data/models"),
+    (str(MODELS / "zzz_yolo11n_v2_1.onnx"), "data/models"),
+]
+binaries = []
+hiddenimports = [
+    "pystray._win32",
+    "uvicorn.logging",
+    "uvicorn.loops.auto",
+    "uvicorn.protocols.http.auto",
+    "uvicorn.lifespan.on",
+]
+for package in ("rapidocr_onnxruntime", "customtkinter"):
+    package_datas, package_binaries, package_hidden = collect_all(package)
+    datas += package_datas
+    binaries += package_binaries
+    hiddenimports += package_hidden
+
+
+a = Analysis(
+    [str(ROOT / "packaging" / "launcher.py")],
+    pathex=[str(ROOT / "src")],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[],
+    noarchive=False,
+    optimize=0,
+)
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="ZZZ-Bidking-Advisor",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=True,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+)
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=True,
+    upx_exclude=[],
+    name="ZZZ-Bidking-Advisor",
+)
