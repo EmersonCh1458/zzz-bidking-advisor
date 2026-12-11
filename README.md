@@ -4,6 +4,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows-blue)
 ![Offline](https://img.shields.io/badge/Network-100%25_Offline-green)
 ![Models](https://img.shields.io/badge/ONNX_Models-%3C19MB_%7C_0_VRAM-blueviolet)
+[![GitHub Release](https://img.shields.io/github/v/release/EmersonCh1458/zzz-bidking-advisor?include_prereleases&style=flat-square&label=Release&color=blue)](https://github.com/EmersonCh1458/zzz-bidking-advisor/releases)
 
 > **打《绝区零》拍卖大亨还在凭感觉瞎喊价、来回点格子翻图鉴、算不清对面是不是在演、最后总在 +200 万上头接盘？**
 >
@@ -49,7 +50,7 @@
 ## 三、三步直接开用
 
 ### 方式一：绿色便携版（推荐，免装 Python / Git）
-1. 前往右侧 **GitHub Releases** 下载最新压缩包（已内置离线双 ONNX 模型，后续模型更新亦通过 Releases 分发）；
+1. 前往 [**GitHub Releases（点此直达最新版本下载）**](https://github.com/EmersonCh1458/zzz-bidking-advisor/releases/latest) 下载最新压缩包（已内置离线双 ONNX 模型，后续模型更新亦通过 Releases 分发）；
 2. 将《绝区零》显示模式设为 **「无边框窗口」**；
 3. 解压后双击 **`ZZZ-Bidking-Advisor.exe`** 打开桌面控制盒：
    - 一键切换 **单屏模式（置顶 HUD） / 双屏模式（网页控制台）**；
