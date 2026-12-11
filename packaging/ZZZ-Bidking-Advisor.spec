@@ -2,8 +2,9 @@
 """PyInstaller spec for ZZZ Bidking Advisor.
 
 Run via packaging/build_release.ps1.  The ONNX models are listed in datas so
-a --onefile build still finds them inside sys._MEIPASS; the release script
-additionally copies the full data/ tree beside the executable for --onedir.
+PyInstaller always bundles exactly one copy under ``_internal/data/models``;
+the release script copies the other ``data/`` assets beside the executable
+but deliberately skips ``data/models`` to avoid a second multi-megabyte copy.
 """
 from pathlib import Path
 
@@ -13,6 +14,8 @@ ROOT = Path(SPECPATH).resolve().parent
 MODELS = ROOT / "data" / "models"
 STATIC = ROOT / "src" / "zzz_auction" / "static"
 
+# Keep the ONNX weights as the single internal copy.  ``data/models`` is
+# intentionally not copied beside the exe by build_release.ps1.
 datas = [
     (str(STATIC), "zzz_auction/static"),
     (str(MODELS / "jev_student_int8.onnx"), "data/models"),
@@ -46,6 +49,16 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+
+# cv2's PyInstaller hook always pulls in the FFmpeg video backend.  This app
+# only captures still frames (no VideoCapture/VideoWriter), so the ~41 MB DLL
+# is dead weight in the release package.
+a.binaries = [
+    entry
+    for entry in a.binaries
+    if "opencv_videoio_ffmpeg" not in str(entry[0]).lower()
+]
+
 pyz = PYZ(a.pure)
 
 exe = EXE(

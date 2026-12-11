@@ -211,6 +211,8 @@ class BoardVisionParser(BoardGridMixin):
         self.locator = YoloLocator()
         self.last_viewport: Optional[ViewportTransform] = None
         self.last_hud_probe: Dict[str, object] = {}
+        self._hud_probe_cache: Dict[str, Dict[str, object]] = {}
+        self._hud_context_token = 0
         self._vp_cache: Dict[Tuple[int, int], Optional[ViewportTransform]] = {}
         self._vp_ts: Dict[Tuple[int, int], float] = {}
         self._f720_src: Optional[np.ndarray] = None
@@ -259,11 +261,125 @@ class BoardVisionParser(BoardGridMixin):
         self._f720_out = out
         return out
 
+    @staticmethod
+    def _is_standard_16_9_viewport(
+        transform: Optional[ViewportTransform], frame_bgr: np.ndarray
+    ) -> bool:
+        """True for a plain full-frame 16:9 resize, where the 720p ROIs apply."""
+        if transform is None:
+            return False
+        height, width = frame_bgr.shape[:2]
+        if height <= 0 or width <= 0:
+            return False
+        if abs(width / float(height) - 16.0 / 9.0) > 0.02:
+            return False
+        if abs(float(transform.sx) - float(transform.sy)) > 0.02:
+            return False
+        return (
+            abs(float(transform.x0)) <= 2.0
+            and abs(float(transform.y0)) <= 2.0
+            and abs(float(transform.x1) - width) <= 2.0
+            and abs(float(transform.y1) - height) <= 2.0
+        )
+
+    # A HUD probe may only be reused for a very short window: the header band
+    # carries the round digit, the sunk cost and the reference range, all of
+    # which can change while the surrounding board looks identical.
+    HUD_PROBE_TTL_SEC = 0.35
+
+    @staticmethod
+    def _clamp_roi(
+        roi: Optional[Tuple[int, int, int, int]], width: int, height: int
+    ) -> Optional[Tuple[int, int, int, int]]:
+        if roi is None:
+            return None
+        x0, y0, x1, y1 = roi
+        x0 = max(0, min(width, int(x0)))
+        x1 = max(0, min(width, int(x1)))
+        y0 = max(0, min(height, int(y0)))
+        y1 = max(0, min(height, int(y1)))
+        if x1 - x0 < 2 or y1 - y0 < 2:
+            return None
+        return (x0, y0, x1, y1)
+
+    @classmethod
+    def _roi_pixels(
+        cls, crop: np.ndarray, roi: Optional[Tuple[int, int, int, int]]
+    ) -> Optional[np.ndarray]:
+        if roi is None:
+            return None
+        height, width = crop.shape[:2]
+        clamped = cls._clamp_roi(roi, width, height)
+        if clamped is None:
+            return None
+        x0, y0, x1, y1 = clamped
+        return crop[y0:y1, x0:x1].copy()
+
+    @staticmethod
+    def _char_roi(
+        text: str, box: Iterable[Iterable[float]], index: int
+    ) -> Optional[Tuple[int, int, int, int]]:
+        """Axis-aligned rect of one character inside an OCR token box."""
+        points = list(box)
+        if not points or not text:
+            return None
+        xs = [float(p[0]) for p in points]
+        ys = [float(p[1]) for p in points]
+        x0, x1 = min(xs), max(xs)
+        y0, y1 = min(ys), max(ys)
+        if x1 - x0 < 1 or y1 - y0 < 1:
+            return None
+        char_w = (x1 - x0) / max(1, len(text))
+        pad = max(1.0, char_w * 0.15)
+        return (
+            int(x0 + index * char_w - pad),
+            int(y0),
+            int(x0 + (index + 1) * char_w + pad),
+            int(y1),
+        )
+
+    @staticmethod
+    def _token_roi(
+        box: Iterable[Iterable[float]],
+    ) -> Optional[Tuple[int, int, int, int]]:
+        points = list(box)
+        if not points:
+            return None
+        xs = [float(p[0]) for p in points]
+        ys = [float(p[1]) for p in points]
+        return (int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys)))
+
+    def _hud_rois_match(self, entry: Dict[str, object], crop: np.ndarray) -> bool:
+        """True when every cached changing ROI is still pixel-identical."""
+        checked = False
+        for roi_key, px_key in (("round_roi", "round_px"), ("sunk_roi", "sunk_px")):
+            roi = cast(Optional[Tuple[int, int, int, int]], entry.get(roi_key))
+            stored = entry.get(px_key)
+            if roi is None or not isinstance(stored, np.ndarray):
+                continue
+            current = self._roi_pixels(crop, roi)
+            if current is None or current.shape != stored.shape:
+                return False
+            if not np.array_equal(current, stored):
+                return False
+            checked = True
+        return checked
+
+    def invalidate_hud_cache(self) -> None:
+        """Drop cached HUD probes when a new match context starts."""
+        self._hud_probe_cache.clear()
+        self.last_hud_probe = {}
+        self._hud_context_token = int(getattr(self, "_hud_context_token", 0)) + 1
+
     def _probe_hud_source(self, frame_bgr: np.ndarray) -> Dict[str, object]:
         """OCR the source-space header band for reflowed phone HUDs."""
         transform = self.last_viewport
         probe: Dict[str, object] = {}
         if transform is None or not transform.meaningful:
+            return probe
+        if self._is_standard_16_9_viewport(transform, frame_bgr):
+            # A full-frame 16:9 resize already maps the HUD into the 720p ROIs.
+            self.last_hud_probe = {}
             return probe
         height, width = frame_bgr.shape[:2]
         bx0 = transform.x0 + 177.5 * transform.sx
@@ -282,14 +398,43 @@ class BoardVisionParser(BoardGridMixin):
             crop = cv2.resize(
                 crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA
             )
+        now = time.monotonic()
+        # Context (resolution + viewport rect + match generation) keeps a probe
+        # from surviving into a different match even on the same monitor.
+        context = (
+            int(height),
+            int(width),
+            band_x0,
+            band_y0,
+            band_x1,
+            band_y1,
+            int(getattr(self, "_hud_context_token", 0)),
+        )
+        entry = self._hud_probe_cache.get("band")
+        if entry is not None:
+            age = now - float(cast(float, entry.get("t", 0.0)))
+            if (
+                age <= self.HUD_PROBE_TTL_SEC
+                and entry.get("context") == context
+                and self._hud_rois_match(entry, crop)
+            ):
+                cached = dict(cast(Dict[str, object], entry.get("probe") or {}))
+                self.last_hud_probe = cached
+                return cached
+            # Expired, foreign-context, or changed-digit entries are discarded.
+            self._hud_probe_cache.pop("band", None)
+
         t0 = time.perf_counter()
         self._frame_det_calls += 1
+        ocr_ok = True
         try:
             result, _ = self.ocr(crop)
         except Exception:
             result = None
+            ocr_ok = False
         self._frame_ocr_ms += (time.perf_counter() - t0) * 1000.0
         lines: List[Tuple[float, float, str]] = []
+        tokens: List[Tuple[str, object]] = []
         for box, text, score in result or []:
             if score < 0.5:
                 continue
@@ -301,8 +446,10 @@ class BoardVisionParser(BoardGridMixin):
             cx = (min(p[0] for p in box) + max(p[0] for p in box)) / 2
             cy = (min(p[1] for p in box) + max(p[1] for p in box)) / 2
             lines.append((cy, cx, text))
+            tokens.append((text, box))
         text = " ".join(line for _, _, line in sorted(lines))
         if not text:
+            self.last_hud_probe = probe
             return probe
         probe["text"] = text
         match_round = re.search(r"第(\d)回合", text)
@@ -327,6 +474,43 @@ class BoardVisionParser(BoardGridMixin):
             if value is not None:
                 probe["sunk_cost"] = value
         self.last_hud_probe = probe
+        if not ocr_ok:
+            return probe
+
+        round_roi: Optional[Tuple[int, int, int, int]] = None
+        sunk_roi: Optional[Tuple[int, int, int, int]] = None
+        sunk_value = probe.get("sunk_cost")
+        for token_text, box in tokens:
+            if round_roi is None and re.search(r"第\d回合", token_text):
+                round_roi = self._char_roi(token_text, box, 2)
+            elif round_roi is None and "最终拍卖" in token_text:
+                round_roi = self._token_roi(box)
+            if sunk_roi is None and sunk_value is not None:
+                if _parse_int(token_text) == int(sunk_value):
+                    sunk_roi = self._token_roi(box)
+        # Only cache when every changing field we parsed has a comparable ROI;
+        # otherwise the next frame could replay a stale round or sunk cost.
+        if probe.get("round_num") is not None and round_roi is None:
+            return probe
+        if sunk_value is not None and sunk_roi is None:
+            return probe
+        round_px = self._roi_pixels(crop, round_roi)
+        sunk_px = self._roi_pixels(crop, sunk_roi)
+        if (round_roi is not None and round_px is None) or (
+            sunk_roi is not None and sunk_px is None
+        ):
+            return probe
+        if round_roi is None and sunk_roi is None:
+            return probe
+        self._hud_probe_cache["band"] = {
+            "t": now,
+            "context": context,
+            "round_roi": round_roi,
+            "sunk_roi": sunk_roi,
+            "round_px": round_px,
+            "sunk_px": sunk_px,
+            "probe": dict(probe),
+        }
         return probe
 
     # ------------------------------------------------------------------
@@ -358,6 +542,7 @@ class BoardVisionParser(BoardGridMixin):
         self._final_bid_cache.clear()
         self._final_badge_cache.clear()
         self._patch_cache.clear()
+        self.invalidate_hud_cache()
         self._debrief_stabilizer.reset()
         self._board_cache = None
 
@@ -731,6 +916,7 @@ class BoardVisionParser(BoardGridMixin):
                 f"card_price.{index}",
                 frame_bgr,
                 (x0 + 120, y1 - 36, x1 - 8, y1 - 6),
+                allow_det_fallback=False,
                 scale=2.0,
                 tol=2.5,
             )
@@ -853,11 +1039,7 @@ class BoardVisionParser(BoardGridMixin):
             badge_texts = [text.replace(" ", "").upper() for text in badge_rows]
             self._final_badge_cache[cache_key] = (panel_patch(120, 180), badge_texts)
         my_bid_text = self._ocr_text_nodet(frame_bgr, tuple(roi["my_bid"]))
-        if not my_bid_text:
-            my_bid_text = self._ocr_text(frame_bgr, tuple(roi["my_bid"]))
         remaining_text = self._ocr_text_nodet(frame_bgr, tuple(roi["remaining_bids"]))
-        if not remaining_text:
-            remaining_text = self._ocr_text(frame_bgr, tuple(roi["remaining_bids"]))
         cached = self._final_static_cache.get(cache_key)
         if cached is None:
             min_bid_text = self._ocr_text_nodet(frame_bgr, tuple(roi["min_bid_btn"]))
@@ -920,7 +1102,10 @@ class BoardVisionParser(BoardGridMixin):
 
     def parse_sunk_cost(self, frame_bgr: np.ndarray) -> int:
         roi = tuple(self.roi["rois"]["economy"]["sunk_cost"])
-        text = self._ocr_text_nodet(frame_bgr, roi) or self._ocr_text(frame_bgr, roi)
+        # Digit-only ROIs stay detection-free: a full det pass costs seconds
+        # while recognition already reads the value; the HUD probe below is a
+        # cache-backed fallback for reflowed phone layouts.
+        text = self._ocr_text_nodet(frame_bgr, roi)
         value = _parse_value(text)
         if value:
             return int(value)
@@ -931,7 +1116,8 @@ class BoardVisionParser(BoardGridMixin):
 
     def parse_countdown(self, frame_bgr: np.ndarray) -> Optional[float]:
         roi = tuple(self.roi["rois"]["header"]["countdown"])
-        text = self._ocr_text_nodet(frame_bgr, roi) or self._ocr_text(frame_bgr, roi)
+        # Countdown is a short digit string; never pay for a det pass here.
+        text = self._ocr_text_nodet(frame_bgr, roi)
         seconds = _parse_seconds(text)
         if seconds is not None:
             return seconds
@@ -1121,7 +1307,16 @@ class BoardVisionParser(BoardGridMixin):
             return "idle", 0, "", None, None
         if check_debrief and not reuse_phase and self._is_debrief_screen(frame_bgr):
             return "debrief", 0, "结算", None, None
-        if self.last_viewport is not None and self.last_viewport.meaningful:
+        standard_viewport = self._is_standard_16_9_viewport(
+            self.last_viewport, frame_bgr
+        )
+        if standard_viewport:
+            self.last_hud_probe = {}
+        if (
+            self.last_viewport is not None
+            and self.last_viewport.meaningful
+            and not standard_viewport
+        ):
             probe = self._probe_hud_source(frame_bgr)
             p_round = int(probe.get("round_num") or 0)
             p_phase = str(probe.get("phase") or "")
@@ -1892,6 +2087,9 @@ class MatchStateTracker:
                 self.state.players = []
                 self._roster_slugs = ()
                 self._pending_players = None
+                invalidate = getattr(self.parser, "invalidate_hud_cache", None)
+                if callable(invalidate):
+                    invalidate()
             venue = self.parser.parse_venue(frame_bgr)
             if venue:
                 self.state.venue = venue

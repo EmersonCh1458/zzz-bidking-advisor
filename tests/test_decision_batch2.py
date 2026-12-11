@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -188,6 +189,146 @@ class YoloRuleTests(unittest.TestCase):
         cropped = transform.crop(frame)
         self.assertEqual(cropped.shape[:2], (720, 1280))
         self.assertTrue(transform.meaningful)
+
+
+class HudProbeGuardTests(unittest.TestCase):
+    @staticmethod
+    def _parser(transform: ViewportTransform) -> BoardVisionParser:
+        parser = BoardVisionParser.__new__(BoardVisionParser)
+        parser.last_viewport = transform
+        parser.last_hud_probe = {}
+        parser._hud_probe_cache = {}
+        parser._hud_context_token = 0
+        parser._frame_det_calls = 0
+        parser._frame_ocr_ms = 0.0
+        parser.ocr = mock.Mock(return_value=([], None))
+        return parser
+
+    @staticmethod
+    def _mobile_frame_transform():
+        frame = np.zeros((1080, 2416, 3), dtype=np.uint8)
+        transform = ViewportTransform(
+            x0=300,
+            y0=0,
+            x1=1810,
+            y1=848,
+            sx=1.5,
+            sy=1.5,
+            source_size=(1080, 2416),
+        )
+        return frame, transform
+
+    @staticmethod
+    def _hud_lines(round_digit: int = 1, sunk: str = "12,000"):
+        return [
+            (
+                [[500, 100], [600, 100], [600, 130], [500, 130]],
+                f"第{round_digit}回合",
+                0.99,
+            ),
+            (
+                [[900, 150], [1080, 150], [1080, 175], [900, 175]],
+                "本局投入",
+                0.99,
+            ),
+            (
+                [[1100, 150], [1180, 150], [1180, 175], [1100, 175]],
+                sunk,
+                0.99,
+            ),
+        ]
+
+    def test_standard_16_9_full_frame_skips_probe(self):
+        for width, height in ((1920, 1080), (2560, 1440)):
+            frame = np.zeros((height, width, 3), dtype=np.uint8)
+            transform = ViewportTransform(
+                x0=0,
+                y0=0,
+                x1=float(width),
+                y1=float(height),
+                sx=width / 1280.0,
+                sy=height / 720.0,
+                source_size=(height, width),
+            )
+            self.assertTrue(
+                BoardVisionParser._is_standard_16_9_viewport(transform, frame)
+            )
+            parser = self._parser(transform)
+            self.assertEqual(parser._probe_hud_source(frame), {})
+            parser.ocr.assert_not_called()
+
+    def test_mobile_viewport_probe_result_is_cached(self):
+        frame, transform = self._mobile_frame_transform()
+        self.assertFalse(BoardVisionParser._is_standard_16_9_viewport(transform, frame))
+        parser = self._parser(transform)
+        parser.ocr = mock.Mock(return_value=(self._hud_lines(), None))
+        first = parser._probe_hud_source(frame)
+        second = parser._probe_hud_source(frame)
+        parser.ocr.assert_called_once()
+        self.assertEqual(first, second)
+        self.assertEqual(second["round_num"], 1)
+        self.assertEqual(second["sunk_cost"], 12000)
+
+    def test_hud_cache_expires_after_ttl(self):
+        frame, transform = self._mobile_frame_transform()
+        parser = self._parser(transform)
+        parser.ocr = mock.Mock(return_value=(self._hud_lines(), None))
+        with mock.patch(
+            "zzz_auction.vision.time.monotonic",
+            side_effect=[100.0, 100.2, 100.6],
+        ):
+            parser._probe_hud_source(frame)
+            parser._probe_hud_source(frame)
+            parser._probe_hud_source(frame)
+        self.assertEqual(parser.ocr.call_count, 2)
+
+    def test_hud_cache_invalidated_for_new_match_context(self):
+        frame, transform = self._mobile_frame_transform()
+        parser = self._parser(transform)
+        parser.ocr = mock.Mock(return_value=(self._hud_lines(), None))
+        parser._probe_hud_source(frame)
+        parser.invalidate_hud_cache()
+        parser._probe_hud_source(frame)
+        self.assertEqual(parser.ocr.call_count, 2)
+        self.assertEqual(parser._hud_context_token, 1)
+
+    def test_round_digit_change_busts_cache_within_ttl(self):
+        frame_a, transform = self._mobile_frame_transform()
+        parser = self._parser(transform)
+        parser.ocr = mock.Mock(
+            side_effect=[(self._hud_lines(1), None), (self._hud_lines(2), None)]
+        )
+        first = parser._probe_hud_source(frame_a)
+        entry = parser._hud_probe_cache["band"]
+        roi = entry["round_roi"]
+        bx0 = transform.x0 + 177.5 * transform.sx
+        by0 = transform.y0 + 157.5 * transform.sy
+        bx1 = transform.x0 + 718.5 * transform.sx
+        band_x0 = max(0, int(bx0 - 90 * transform.sx))
+        band_y0 = max(0, int(by0 - 360 * transform.sy))
+        band_x1 = min(frame_a.shape[1], int(bx1 + 900 * transform.sx))
+        band_y1 = min(frame_a.shape[0], int(by0 + 40 * transform.sy))
+        longest = max(band_x1 - band_x0, band_y1 - band_y0)
+        scale = 1600.0 / longest if longest > 1600 else 1.0
+        src_x = band_x0 + int(roi[0] / scale) + 2
+        src_y = band_y0 + int(roi[1] / scale) + 2
+        frame_b = frame_a.copy()
+        frame_b[src_y, src_x] = 255
+        second = parser._probe_hud_source(frame_b)
+        self.assertEqual(parser.ocr.call_count, 2)
+        self.assertEqual(first["round_num"], 1)
+        self.assertEqual(second["round_num"], 2)
+
+    def test_numeric_rois_do_not_fall_back_to_detection(self):
+        parser = BoardVisionParser()
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        with (
+            mock.patch.object(parser, "_ocr_text_nodet", return_value="18,000"),
+            mock.patch.object(parser, "_ocr_text") as det,
+        ):
+            self.assertEqual(parser.parse_sunk_cost(frame), 18_000)
+            self.assertEqual(parser.parse_countdown(frame), 18.0)
+            det.assert_not_called()
 
 
 class MobileViewportTests(unittest.TestCase):

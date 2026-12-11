@@ -33,13 +33,16 @@ Remove-Item -Force (Join-Path $DistDir "_internal\MSVCP140*.dll"), (Join-Path $D
 $TargetData = Join-Path $DistDir "data"
 if (Test-Path $TargetData) { Remove-Item -Recurse -Force $TargetData }
 Copy-Item -Recurse -Force (Join-Path $RepoRoot "data") $TargetData
+# Models are already bundled once under _internal\data\models by the spec.
+# Drop the copy that came with data/ so the release does not carry ~19 MB twice.
+$DuplicateModels = Join-Path $TargetData "models"
+if (Test-Path $DuplicateModels) { Remove-Item -Recurse -Force $DuplicateModels }
 
 $RequiredModels = @(
     "jev_student_int8.onnx",
     "zzz_yolo11n_v2_1.onnx"
 )
 $ModelDirs = @(
-    (Join-Path $TargetData "models"),
     (Join-Path $DistDir "_internal\data\models")
 )
 foreach ($ModelDir in $ModelDirs) {
