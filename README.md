@@ -48,9 +48,9 @@
 ---
 
 ## 三、三步直接开用
-
+[![Get it from GitHub Releases](https://img.shields.io/badge/Get_it_from-GitHub_Releases-2ea44f?style=for-the-badge&logo=github&logoColor=white)](https://github.com/EmersonCh1458/zzz-bidking-advisor/releases)
 ### 方式一：绿色便携版（推荐，免装 Python / Git）
-1. 前往 [**GitHub Releases（点此直达最新版本下载）**](https://github.com/EmersonCh1458/zzz-bidking-advisor/releases/latest) 下载最新压缩包（已内置离线双 ONNX 模型，后续模型更新亦通过 Releases 分发）；
+1. 前往 [**GitHub Releases(点此直达最新版本下载)**](https://github.com/EmersonCh1458/zzz-bidking-advisor/releases/latest) 下载最新压缩包（已内置离线双 ONNX 模型，后续模型更新亦通过 Releases 分发）；
 2. 将《绝区零》显示模式设为 **「无边框窗口」**；
 3. 解压后双击 **`ZZZ-Bidking-Advisor.exe`** 打开桌面控制盒：
    - 一键切换 **单屏模式（置顶 HUD） / 双屏模式（网页控制台）**；
