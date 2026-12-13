@@ -24,6 +24,7 @@ from zzz_auction.advisor import (
     snipe_decision_label,
 )
 from zzz_auction.catalog import CollectibleCatalog
+from zzz_auction.hero_skills import free_clue_budget, skill_for, SLUG_ALIASES
 from zzz_auction.characters import (
     derive_constraints,
     get_character,
@@ -1688,6 +1689,19 @@ class SnipeDecisionLabelTests(unittest.TestCase):
         self.assertEqual(avoid["decision"], "avoid")
         self.assertEqual(avoid["label"], "放弃抢拍")
         self.assertEqual(avoid["tone"], "bad")
+
+
+class CharacterSlugAliasTest(unittest.TestCase):
+    def test_canonical_slugs_resolve(self) -> None:
+        self.assertEqual(skill_for("pelios").free_clues, 3)
+        self.assertEqual(skill_for("severian").auction_bonus_full_items, 2)
+        self.assertEqual(free_clue_budget("pelios", used=1), 2)
+
+    def test_legacy_slugs_resolve_via_aliases(self) -> None:
+        for legacy, canonical in SLUG_ALIASES.items():
+            self.assertEqual(skill_for(legacy), skill_for(canonical), legacy)
+        self.assertEqual(free_clue_budget("pelloy", used=2), 1)
+        self.assertEqual(skill_for("  SEVE  ").slug, "severian")
 
 
 if __name__ == "__main__":

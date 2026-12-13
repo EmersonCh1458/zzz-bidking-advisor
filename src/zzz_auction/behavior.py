@@ -12,20 +12,21 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence
 
+from .hero_skills import canonical_slug
 from .models import ClueOffer, MatchEvent, PlayerBehaviorSummary
 
 # Characters whose skills create extra clues; the counters are consumed by the
 # advisor and exported in the Jev state packet.
 SKILL_COUNTER_DEFAULTS: Dict[str, Dict[str, int]] = {
-    "pelloy": {"free_clues_total": 3, "free_clues_used": 0},
+    "pelios": {"free_clues_total": 3, "free_clues_used": 0},
     "vivian": {"clues_stolen": 0},
     "fioni": {"snipe_bonus_clues": 0, "extra_buys_used": 0},
-    "seve": {"auction_win_bonus_full_items": 0},
+    "severian": {"auction_win_bonus_full_items": 0},
 }
 
 
 def _slug(value: Optional[str]) -> Optional[str]:
-    return (value or "").strip().lower() or None
+    return canonical_slug(value)
 
 
 @dataclass
@@ -106,11 +107,11 @@ class BehaviorAccountant:
             row.skill_counter["snipe_bonus_clues"] = (
                 row.skill_counter.get("snipe_bonus_clues", 0) + 2
             )
-        if event_type == "buy_clue" and slug == "pelloy":
+        if event_type == "buy_clue" and slug == "pelios":
             used = row.skill_counter.get("free_clues_used", 0)
             total = row.skill_counter.get("free_clues_total", 3)
             row.skill_counter["free_clues_used"] = min(total, used + 1)
-        if event_type == "bid_clue" and slug == "seve" and target_bid:
+        if event_type == "bid_clue" and slug == "severian" and target_bid:
             row.skill_counter["auction_win_bonus_full_items"] = (
                 row.skill_counter.get("auction_win_bonus_full_items", 0) + 2
             )

@@ -241,8 +241,8 @@ class PlayerBehaviorSummary(BaseModel):
     spent_est: int = 0
     clues_won: int = 0
     sniped_rounds: List[int] = Field(default_factory=list)
-    # Free-counter / steal-counter bookkeeping (pelloy free clues, vivian
-    # steals, fioni/seve bonus clues) so a later round knows what is spent.
+    # Free-counter / steal-counter bookkeeping (pelios free clues, vivian
+    # steals, fioni/severian bonus clues) so a later round knows what is spent.
     skill_counter: Dict[str, int] = Field(default_factory=dict)
     known_clue_count: int = 0
 
@@ -309,7 +309,7 @@ class MatchState(BaseModel):
                 cname = CATEGORY_NAMES.get(item.category_id, str(item.category_id))
                 by_category[cname] = by_category.get(cname, 0) + 1
         known_value = sum(
-            int(round(item.est_mean))
+            int(round(item.est_expected or 0))
             for item in self.board_items
             if item.is_full_info or item.exact_item_id is not None
         )
@@ -326,7 +326,7 @@ class MatchState(BaseModel):
             "exhausted_qualities": list(self.clues.exhausted_qualities),
             "exhausted_categories": list(self.clues.exhausted_categories),
             "total_items": int(self.clues.total_items or 0),
-            "total_cells": int(sum(b.occupied_cells for b in self.board_items)),
+            "total_cells": int(sum(b.cells for b in self.board_items)),
         }
         return JevStatePacket(
             seat_characters=seat_chars,

@@ -9,6 +9,8 @@ small bucket that the board component already proved possible.
 from __future__ import annotations
 
 import json
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -33,6 +35,19 @@ MIN_TEMPLATE_MARGIN = 0.08
 
 MIN_ICON_STD = 12.0
 MIN_ICON_SCORE = 0.65
+
+# ``match_sprite_template`` walks only the records whose footprint (and quality)
+# matches the patch.  Indexes are memoised per records sequence; the cache holds
+# a strong reference so ``id(records)`` cannot be recycled while cached.
+_TEMPLATE_INDEX_CACHE: "OrderedDict[int, tuple]" = OrderedDict()
+_TEMPLATE_INDEX_CACHE_MAX = 4
+_TEMPLATE_INDEX_LOCK = threading.Lock()
+
+# Resized templates are reused across frames (a board keeps the same sprites
+# for many seconds).  Bounded LRU so a long session cannot grow without limit.
+_SCALED_TEMPLATE_CACHE: "OrderedDict[Tuple[int, float], np.ndarray]" = OrderedDict()
+_SCALED_TEMPLATE_CACHE_MAX = 1024
+_SCALED_TEMPLATE_LOCK = threading.Lock()
 
 
 def _imread_unicode(path: Path, flags: int) -> Optional[np.ndarray]:
@@ -252,6 +267,71 @@ def _record_dict(record: SpriteRecord) -> dict:
     }
 
 
+def _template_groups(
+    records: Sequence[SpriteRecord],
+) -> Tuple[
+    Dict[Tuple[int, int], List[SpriteRecord]],
+    Dict[Tuple[int, int, int], List[SpriteRecord]],
+]:
+    """Group records by footprint and (footprint, quality), memoised per sequence."""
+    cache_key = id(records)
+    with _TEMPLATE_INDEX_LOCK:
+        cached = _TEMPLATE_INDEX_CACHE.get(cache_key)
+        if cached is not None and cached[0] is records and cached[1] == len(records):
+            _TEMPLATE_INDEX_CACHE.move_to_end(cache_key)
+            return cached[2], cached[3]
+    by_footprint: Dict[Tuple[int, int], List[SpriteRecord]] = {}
+    by_full: Dict[Tuple[int, int, int], List[SpriteRecord]] = {}
+    for record in records:
+        by_footprint.setdefault((record.rows, record.cols), []).append(record)
+        by_full.setdefault((record.rows, record.cols, record.quality), []).append(
+            record
+        )
+    with _TEMPLATE_INDEX_LOCK:
+        _TEMPLATE_INDEX_CACHE[cache_key] = (
+            records,
+            len(records),
+            by_footprint,
+            by_full,
+        )
+        _TEMPLATE_INDEX_CACHE.move_to_end(cache_key)
+        while len(_TEMPLATE_INDEX_CACHE) > _TEMPLATE_INDEX_CACHE_MAX:
+            _TEMPLATE_INDEX_CACHE.popitem(last=False)
+    return by_footprint, by_full
+
+
+def _scaled_template(record: SpriteRecord, scale: float) -> np.ndarray:
+    """Resize a sprite once per (item, scale); cheap linear/area sampling."""
+    key = (int(record.item_id), round(float(scale), 2))
+    with _SCALED_TEMPLATE_LOCK:
+        cached = _SCALED_TEMPLATE_CACHE.get(key)
+        if cached is not None:
+            _SCALED_TEMPLATE_CACHE.move_to_end(key)
+            return cached
+    interpolation = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    template = cv2.resize(
+        record.img,
+        None,
+        fx=float(scale),
+        fy=float(scale),
+        interpolation=interpolation,
+    )
+    with _SCALED_TEMPLATE_LOCK:
+        _SCALED_TEMPLATE_CACHE[key] = template
+        _SCALED_TEMPLATE_CACHE.move_to_end(key)
+        while len(_SCALED_TEMPLATE_CACHE) > _SCALED_TEMPLATE_CACHE_MAX:
+            _SCALED_TEMPLATE_CACHE.popitem(last=False)
+    return template
+
+
+def clear_template_caches() -> None:
+    """Drop memoised groupings and resized templates (tests / library reload)."""
+    with _TEMPLATE_INDEX_LOCK:
+        _TEMPLATE_INDEX_CACHE.clear()
+    with _SCALED_TEMPLATE_LOCK:
+        _SCALED_TEMPLATE_CACHE.clear()
+
+
 def match_sprite_template(
     f720: np.ndarray,
     records: Sequence[SpriteRecord],
@@ -274,22 +354,17 @@ def match_sprite_template(
     scales = np.arange(0.5, max_scale + 0.001, TEMPLATE_SCALE_STEP)
     if scales.size == 0:
         return None
+    by_footprint, by_full = _template_groups(records)
+    if quality is None:
+        candidates = by_footprint.get((rows, cols), ())
+    else:
+        candidates = by_full.get((rows, cols, quality), ())
     best = None
     best_score, second = -1.0, -1.0
-    for record in records:
-        if record.rows != rows or record.cols != cols:
-            continue
-        if quality is not None and record.quality != quality:
-            continue
+    for record in candidates:
         local_best = -1.0
         for scale in scales:
-            template = cv2.resize(
-                record.img,
-                None,
-                fx=float(scale),
-                fy=float(scale),
-                interpolation=cv2.INTER_CUBIC,
-            )
+            template = _scaled_template(record, float(scale))
             if template.shape[0] > patch.shape[0] or template.shape[1] > patch.shape[1]:
                 continue
             score = float(

@@ -47,7 +47,6 @@ from .policy import (
     resolve_system_route,
     should_snipe,
     summarize_outline_risk,
-    system1_card_signal,
 )
 
 VENUE_LABELS = {"dazhong": "大众场", "xingui": "新贵场", "fuhao": "富豪场"}
@@ -484,7 +483,6 @@ def advise_clue_buy(
     econ = economics or load_venue_economics(state.venue)
     cons = constraints or _constraints_for_state(state)
     _, jev_result, route = _system1_context(state)
-    s1_active = route.uses_system1
     cards = [
         o
         for o in (offers if offers is not None else state.round_offers)
@@ -531,16 +529,6 @@ def advise_clue_buy(
             + outline_eig
             + structured_eig
         )
-        if s1_active:
-            signal = system1_card_signal(jev_result, offer.card_index)
-            if signal is not None:
-                # S1 nudges the clue ranking; the price/net arithmetic stays
-                # deterministic and is recomputed below.
-                expected_gain += (signal["positive_prob"] - 0.5) * max(price, 1) * 0.35
-                notes.append(
-                    f"S1 正收益概率 {signal['positive_prob']:.0%}，"
-                    f"对手抢拍概率 {signal['opponent_snipe_prob']:.0%}"
-                )
         notes.extend(outline_notes)
         notes.extend(structured_notes)
         if pool_factor > 1.0:
@@ -656,17 +644,6 @@ def advise_clue_auction(
     uplift += outline_eig * 0.45 + structured_eig * 0.50
     if cons.auction_win_bonus_full_items:
         uplift += float(cons.auction_win_bonus_full_items) * 85_000.0
-    s1_note = ""
-    if route.uses_system1:
-        signal = system1_card_signal(jev_result, target.card_index)
-        if signal is not None:
-            uplift += max(0.0, signal["expected_positive_net"]) * 0.30
-            snipe = max(0.0, min(1.0, signal["opponent_snipe_prob"]))
-            if snipe > 0.5:
-                uplift *= max(0.60, 1.0 - 0.25 * (snipe - 0.5))
-            s1_note = (
-                f"S1 正收益概率 {signal['positive_prob']:.0%}，对手抢拍概率 {snipe:.0%}"
-            )
     left = (
         rounds_left if rounds_left is not None else max(1, 5 - max(1, state.round_num))
     )
@@ -686,8 +663,6 @@ def advise_clue_auction(
         reason += (
             f"；赛维里安每次拍得额外 {cons.auction_win_bonus_full_items} 件完整物品"
         )
-    if s1_note:
-        reason += "；" + s1_note
     if outline_notes:
         reason += "；" + "；".join(outline_notes)
     if structured_notes:
