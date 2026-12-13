@@ -24,7 +24,7 @@ from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from zzz_auction.jev_features import encode_snapshot
+from zzz_auction.jev_features import encode_snapshot, encode_snapshot_v6
 
 MODEL_RELATIVE_PATH = Path("data") / "models" / "jev_student_int8.onnx"
 MODEL_ENV_OVERRIDE = "ZZZ_JEV_MODEL_PATH"
@@ -175,10 +175,14 @@ def _card_confidence(values: Sequence[float]) -> float:
     return sum(max(float(v), 1.0 - float(v)) for v in values) / len(values)
 
 
-def _state_signature(snapshot: Mapping[str, Any]) -> Tuple[Any, ...]:
+def _state_signature(
+    snapshot: Mapping[str, Any],
+    protocol_version: str = "v3",
+) -> Tuple[Any, ...]:
     """Round/phase/cost/known-value/offers/events fingerprint for the cache."""
     board = _as_dict(snapshot.get("board_summary") or {})
-    return (
+    base: Tuple[Any, ...] = (
+        protocol_version,
         int(_as_float(snapshot.get("round_num"))),
         str(snapshot.get("phase") or ""),
         int(_as_float(snapshot.get("sunk_cost"))),
@@ -188,6 +192,13 @@ def _state_signature(snapshot: Mapping[str, Any]) -> Tuple[Any, ...]:
         _stable_json(list(snapshot.get("clue_offers") or [])),
         _stable_json(list(snapshot.get("recent_events") or [])),
     )
+    if protocol_version != "v3":
+        return base + (
+            _stable_json(snapshot.get("opponent_posteriors") or {}),
+            _stable_json(snapshot.get("s2_quantiles") or {}),
+            _stable_json(snapshot.get("board_grid") or []),
+        )
+    return base
 
 
 class JevInferenceEngine:
@@ -202,6 +213,8 @@ class JevInferenceEngine:
         self.intra_op_threads = max(1, int(intra_op_threads))
         self._session: Any = None
         self._error: Optional[str] = None
+        self._protocol: str = "v3"
+        self._input_names: Tuple[str, ...] = ("state_vec", "query_vecs")
         self._cache: "OrderedDict[Tuple[Any, ...], JevPrediction]" = OrderedDict()
         self._lock = threading.Lock()
         self._load()
@@ -229,16 +242,61 @@ class JevInferenceEngine:
                     + ", ".join(session.get_providers())
                 )
             self._session = session
+            self._protocol, self._input_names = self._detect_signature(session)
             # Warm the kernels so the first HUD frame is not the slow one.
-            zeros_state = np.zeros((1, 1, 64), dtype=np.float32)
-            zeros_query = np.zeros((1, 3, 16), dtype=np.float32)
-            session.run(
-                None,
-                {"state_vec": zeros_state, "query_vecs": zeros_query},
-            )
+            session.run(None, self._build_feed({}, warmup=True))
         except Exception as exc:  # noqa: BLE001 - degradation must be total
             self._session = None
             self._error = f"{type(exc).__name__}: {exc}"
+
+    @staticmethod
+    def _detect_signature(session: Any) -> Tuple[str, Tuple[str, ...]]:
+        inputs = list(session.get_inputs() or [])
+        names = tuple(str(inp.name) for inp in inputs)
+        if len(inputs) == 1:
+            return "v6_lgbm", names
+        shapes = {str(inp.name): list(inp.shape or []) for inp in inputs}
+        st_shape = shapes.get("state_vec") or []
+        st_dim = st_shape[-1] if st_shape else 64
+        if "board_grid" in shapes or st_dim == 96:
+            return "v6_dual", names
+        return "v3", names
+
+    def _build_feed(
+        self,
+        packet: Any,
+        *,
+        warmup: bool = False,
+    ) -> Dict[str, np.ndarray]:
+        if self._protocol == "v3":
+            if warmup:
+                return {
+                    "state_vec": np.zeros((1, 1, 64), dtype=np.float32),
+                    "query_vecs": np.zeros((1, 3, 16), dtype=np.float32),
+                }
+            state_vec, query_vecs = encode_snapshot(packet)
+            return {
+                "state_vec": np.asarray(state_vec, dtype=np.float32),
+                "query_vecs": np.asarray(query_vecs, dtype=np.float32),
+            }
+
+        enc = encode_snapshot_v6({} if warmup else packet)
+        if self._protocol == "v6_lgbm":
+            inp_name = self._input_names[0] if self._input_names else "float_input"
+            return {inp_name: enc["flat_vec"]}
+
+        feed: Dict[str, np.ndarray] = {}
+        for name in self._input_names:
+            if name in enc:
+                feed[name] = enc[name]
+        if not feed:
+            feed["state_vec"] = enc["state_vec"]
+            feed["query_vecs"] = enc["query_vecs"]
+        return feed
+
+    @property
+    def protocol(self) -> str:
+        return self._protocol
 
     @property
     def available(self) -> bool:
@@ -259,7 +317,7 @@ class JevInferenceEngine:
         if self._session is None:
             return None
         snapshot = _as_dict(packet)
-        signature = _state_signature(snapshot)
+        signature = _state_signature(snapshot, self._protocol)
 
         with self._lock:
             cached = self._cache.get(signature)
@@ -269,14 +327,8 @@ class JevInferenceEngine:
 
             started = time.perf_counter()
             try:
-                state_vec, query_vecs = encode_snapshot(packet)
-                raw = self._session.run(
-                    None,
-                    {
-                        "state_vec": np.asarray(state_vec, dtype=np.float32),
-                        "query_vecs": np.asarray(query_vecs, dtype=np.float32),
-                    },
-                )
+                feed = self._build_feed(packet, warmup=False)
+                raw = self._session.run(None, feed)
                 latency_ms = (time.perf_counter() - started) * 1000.0
                 prediction = self._parse_outputs(raw, snapshot, latency_ms)
             except Exception as exc:  # noqa: BLE001 - never crash the HUD

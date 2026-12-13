@@ -274,7 +274,12 @@ class MatchState(BaseModel):
     events: List[MatchEvent] = Field(default_factory=list)
     behavior: List[PlayerBehaviorSummary] = Field(default_factory=list)
 
-    def to_jev_packet(self, max_events: int = 80) -> "JevStatePacket":
+    def to_jev_packet(
+        self,
+        max_events: int = 80,
+        opponent_posteriors: Optional[Dict[int, Dict[str, float]]] = None,
+        s2_quantiles: Optional[Dict[str, float]] = None,
+    ) -> "JevStatePacket":
         seat_chars: List[Optional[str]] = [None, None, None, None]
         for slot in self.players:
             if 1 <= slot.seat <= 4:
@@ -313,6 +318,44 @@ class MatchState(BaseModel):
             for item in self.board_items
             if item.is_full_info or item.exact_item_id is not None
         )
+        by_cell_size_counts: Dict[str, int] = {}
+        for item in self.board_items:
+            sz_key = str(item.cells if item.has_outline else 1)
+            by_cell_size_counts[sz_key] = by_cell_size_counts.get(sz_key, 0) + 1
+        by_cell_size_serialized = {
+            k: v.model_dump() if hasattr(v, "model_dump") else v
+            for k, v in self.clues.by_cell_size.items()
+        }
+        detected_cells = int(
+            sum(b.cells if b.has_outline else 1 for b in self.board_items)
+        )
+        # 10 rows x 12 cols integer encoding shared with SimEngineV2:
+        # 0=unrevealed, 1=dashed, 2=solid unknown quality, 3..7=C..Z, 8..12=full info C..Z
+        board_grid: List[List[int]] = [[0] * 12 for _ in range(10)]
+        for item in self.board_items:
+            if not item.has_outline:
+                code = 1
+            elif item.quality is None:
+                code = 2
+            elif item.is_full_info or item.exact_item_id is not None:
+                code = 7 + max(1, min(5, int(item.quality)))
+            else:
+                code = 2 + max(1, min(5, int(item.quality)))
+            r_start = max(0, min(9, int(item.r0)))
+            r_end = max(r_start, min(9, int(item.r1)))
+            c_start = max(0, min(11, int(item.c0)))
+            c_end = max(c_start, min(11, int(item.c1)))
+            for r in range(r_start, r_end + 1):
+                for c in range(c_start, c_end + 1):
+                    if code > board_grid[r][c]:
+                        board_grid[r][c] = code
+        posteriors_copy: Dict[int, Dict[str, float]] = {
+            int(seat): {str(k): float(v) for k, v in styles.items()}
+            for seat, styles in (opponent_posteriors or {}).items()
+        }
+        quantiles_copy: Dict[str, float] = {
+            str(k): float(v) for k, v in (s2_quantiles or {}).items()
+        }
         board_summary: Dict[str, Any] = {
             "items_detected": len(self.board_items),
             "solid_items": len(solid),
@@ -322,11 +365,13 @@ class MatchState(BaseModel):
             "known_value": known_value,
             "by_quality": by_quality,
             "by_category": by_category,
-            "by_cell_size": dict(self.clues.by_cell_size),
+            "by_cell_size": by_cell_size_serialized,
+            "by_cell_size_counts": by_cell_size_counts,
             "exhausted_qualities": list(self.clues.exhausted_qualities),
             "exhausted_categories": list(self.clues.exhausted_categories),
             "total_items": int(self.clues.total_items or 0),
             "total_cells": int(sum(b.cells for b in self.board_items)),
+            "detected_cells": detected_cells,
         }
         return JevStatePacket(
             seat_characters=seat_chars,
@@ -337,6 +382,9 @@ class MatchState(BaseModel):
             ref_min=self.clues.ref_min,
             ref_max=self.clues.ref_max,
             board_summary=board_summary,
+            board_grid=board_grid,
+            opponent_posteriors=posteriors_copy,
+            s2_quantiles=quantiles_copy,
             players_behavior=behavior,
             clue_offers=list(self.round_offers),
             recent_events=list(self.events[-max_events:]),
@@ -359,6 +407,9 @@ class JevStatePacket(BaseModel):
     ref_min: Optional[int] = None
     ref_max: Optional[int] = None
     board_summary: Dict[str, Any] = Field(default_factory=dict)
+    board_grid: List[List[int]] = Field(default_factory=list)
+    opponent_posteriors: Dict[int, Dict[str, float]] = Field(default_factory=dict)
+    s2_quantiles: Dict[str, float] = Field(default_factory=dict)
     players_behavior: List[PlayerBehaviorSummary] = Field(default_factory=list)
     clue_offers: List[ClueOffer] = Field(default_factory=list)
     recent_events: List[MatchEvent] = Field(default_factory=list)

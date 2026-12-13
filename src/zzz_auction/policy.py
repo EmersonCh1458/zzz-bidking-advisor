@@ -1206,14 +1206,24 @@ def plan_final_bid(
     # box is not abandoned just because its mean is low.
     ceiling_rate = float(opponent_style.get("ceiling_rate", 1.25) or 1.25)
     chase_ceiling = max(predicted * ceiling_rate, float(prediction.p90 or 0.0))
+    has_placed_final_bid = current > 0
     if min_to_lead > 0 and min_to_lead > chase_ceiling:
         leader_all_in = int(state.sunk_cost) + int(economics.entry_fee) + leader_bid
-        div = expected_dividend(prediction, leader_all_in)
+        div = (
+            expected_dividend(prediction, leader_all_in)
+            if has_placed_final_bid
+            else 0.0
+        )
         step_text = f"{min_step:,}" if min_step is not None else "未知"
+        div_note = (
+            f"放弃加价可吃 25% 分红约 {div:,.0f}"
+            if has_placed_final_bid
+            else "本局未出价，放弃分红为 0"
+        )
         reason = (
             f"追到领先需 {min_to_lead:,}（领先价 {leader_bid:,} + 最小步长 {step_text}）"
             f"{rank_note}，已超过估值上限 {chase_ceiling:,.0f}"
-            f"（E[V]×{ceiling_rate:.2f} 与 P90 取大）；放弃加价可吃 25% 分红约 {div:,.0f}"
+            f"（E[V]×{ceiling_rate:.2f} 与 P90 取大）；{div_note}"
             f"{risk_note}{note_text}"
         )
         return FinalBidPlan(
@@ -1227,7 +1237,11 @@ def plan_final_bid(
             incremental_win_value([predicted], current),
             leader_all_in,
             reason,
-            f"放弃加价，接受 25% 分红（约 {div:,.0f}）",
+            (
+                f"放弃加价，接受 25% 分红（约 {div:,.0f}）"
+                if has_placed_final_bid
+                else "放弃加价，避免高位接盘（未出价分红为 0）"
+            ),
             (),
         )
 
@@ -1237,11 +1251,20 @@ def plan_final_bid(
         target = _min_reachable_at_least(current, steps, min_to_lead)
         if target is None:
             leader_all_in = int(state.sunk_cost) + int(economics.entry_fee) + leader_bid
-            div = expected_dividend(prediction, leader_all_in)
+            div = (
+                expected_dividend(prediction, leader_all_in)
+                if has_placed_final_bid
+                else 0.0
+            )
+            div_note = (
+                f"放弃加价可吃 25% 分红约 {div:,.0f}"
+                if has_placed_final_bid
+                else "本局未出价，放弃分红为 0"
+            )
             reason = (
                 f"追到领先需 {min_to_lead:,}（领先价 {leader_bid:,}）{rank_note}，"
                 f"但 {MAX_STEP_PRESSES} 次按钮内拨不到该价格；"
-                f"放弃加价可吃 25% 分红约 {div:,.0f}{risk_note}{note_text}"
+                f"{div_note}{risk_note}{note_text}"
             )
             return FinalBidPlan(
                 "abandon",
@@ -1254,7 +1277,11 @@ def plan_final_bid(
                 incremental_win_value([predicted], current),
                 leader_all_in,
                 reason,
-                f"放弃加价，接受 25% 分红（约 {div:,.0f}）",
+                (
+                    f"放弃加价，接受 25% 分红（约 {div:,.0f}）"
+                    if has_placed_final_bid
+                    else "放弃加价（未出价分红为 0）"
+                ),
                 (),
             )
     else:
@@ -1263,7 +1290,13 @@ def plan_final_bid(
         )
     increment = max(0, target - current)
     all_in_cost = int(state.sunk_cost) + int(economics.entry_fee) + target
-    div = expected_dividend(prediction, all_in_cost)
+    if not has_placed_final_bid:
+        div = 0.0
+    elif leader_bid > 0:
+        leader_all_in = int(state.sunk_cost) + int(economics.entry_fee) + leader_bid
+        div = expected_dividend(prediction, leader_all_in)
+    else:
+        div = expected_dividend(prediction, all_in_cost)
     values = [
         prediction.p10,
         prediction.p25,

@@ -7,7 +7,8 @@ without target leakage.
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Tuple
+from collections import deque
+from typing import Any, Dict, Mapping, Tuple
 
 import numpy as np
 
@@ -210,3 +211,156 @@ def encode_snapshot(packet: Any) -> Tuple[np.ndarray, np.ndarray]:
         q[ci, 15] = 1.0 if sc in AGGREGATE_TARGET_SCOPES else 0.0
 
     return s[None, None, :], q[None, :, :]
+
+
+STYLE_KEYS: Tuple[str, ...] = (
+    "aggressive_bidder",
+    "dividend_camper",
+    "stealth_sniper",
+)
+
+
+def _normalize_board_grid(raw_grid: Any) -> np.ndarray:
+    """Coerce ``board_grid`` into a ``(10, 12)`` float32 array in ``[0, 12]``."""
+    grid = np.zeros((10, 12), dtype=np.float32)
+    if not isinstance(raw_grid, (list, tuple, np.ndarray)):
+        return grid
+    arr = np.asarray(raw_grid, dtype=np.float32)
+    if arr.ndim == 2:
+        r = min(10, arr.shape[0])
+        c = min(12, arr.shape[1])
+        grid[:r, :c] = np.clip(arr[:r, :c], 0.0, 12.0)
+    return grid
+
+
+def extract_board_topology_features(grid: np.ndarray) -> np.ndarray:
+    """Extract 12 deterministic spatial topology features from a 10x12 grid."""
+    feats = np.zeros(12, dtype=np.float32)
+    g = np.asarray(grid, dtype=np.int32)
+    if g.shape != (10, 12):
+        g = _normalize_board_grid(g).astype(np.int32)
+
+    unrevealed = g == 0
+    feats[0] = float(np.sum(~unrevealed)) / 120.0
+    feats[1] = float(np.sum(unrevealed)) / 120.0
+    feats[2] = float(np.sum(g == 1)) / 120.0
+    feats[3] = float(np.sum(g == 2)) / 120.0
+    feats[4] = float(np.sum((g == 6) | (g == 7) | (g == 11) | (g == 12))) / 120.0
+    feats[5] = float(np.sum(g >= 8)) / 120.0
+
+    # Sliding-window unrevealed big-hole counts (2x2, 3x3, 4x4)
+    u = unrevealed.astype(np.int32)
+    for idx, k in ((6, 2), (7, 3), (8, 4)):
+        wins = 0
+        total_w = (10 - k + 1) * (12 - k + 1)
+        for r in range(10 - k + 1):
+            for c in range(12 - k + 1):
+                if int(np.sum(u[r : r + k, c : c + k])) == k * k:
+                    wins += 1
+        feats[idx] = float(wins) / max(1, total_w)
+
+    # Largest unrevealed 4-connected component
+    visited = np.zeros((10, 12), dtype=bool)
+    max_cc = 0
+    for r in range(10):
+        for c in range(12):
+            if not unrevealed[r, c] or visited[r, c]:
+                continue
+            dq = deque([(r, c)])
+            visited[r, c] = True
+            cnt = 0
+            while dq:
+                cr, cc = dq.popleft()
+                cnt += 1
+                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    nr, nc = cr + dr, cc + dc
+                    if 0 <= nr < 10 and 0 <= nc < 12:
+                        if unrevealed[nr, nc] and not visited[nr, nc]:
+                            visited[nr, nc] = True
+                            dq.append((nr, nc))
+            if cnt > max_cc:
+                max_cc = cnt
+    feats[9] = float(max_cc) / 120.0
+
+    center_mask = np.zeros((10, 12), dtype=bool)
+    center_mask[2:8, 2:10] = True
+    feats[10] = float(np.sum((~unrevealed) & center_mask)) / 48.0
+    feats[11] = float(np.sum((~unrevealed) & (~center_mask))) / 72.0
+    return feats
+
+
+def encode_snapshot_v6(packet: Any) -> Dict[str, np.ndarray]:
+    """Encode a ``JevStatePacket`` or snapshot dict into v6 multi-modal tensors.
+
+    Returns a dict with:
+        - ``state_vec``: ``(1, 1, 96)`` float32
+        - ``query_vecs``: ``(1, 3, 16)`` float32
+        - ``board_grid``: ``(1, 1, 10, 12)`` float32 (normalized ``[0, 1]``)
+        - ``flat_vec``: ``(1, 144)`` float32 (``state_vec`` + flattened ``query_vecs``)
+    """
+    snap = _as_dict(packet)
+    s_v3, q_v3 = encode_snapshot(snap)
+    s96 = np.zeros(96, dtype=np.float32)
+    s96[:54] = s_v3[0, 0, :54]
+
+    rmin = float(snap.get("ref_min") or 0.0)
+    rmax = float(snap.get("ref_max") or 0.0)
+    scale = max(1.0, rmax - rmin) if rmax > rmin else 1e6
+
+    # 54:64 -> cell-size & density slots aligned with SimEngineV2
+    bs = _as_dict(snap.get("board_summary") or {})
+    s96[54] = min(1.5, float(bs.get("detected_cells") or 0.0) / 120.0)
+    s96[55] = min(1.0, float(bs.get("grey_big_items") or 0.0) / 20.0)
+    s96[56] = min(1.5, float(bs.get("total_items") or 0.0) / 40.0)
+    by_csz = _as_dict(bs.get("by_cell_size_counts") or bs.get("by_cell_size") or {})
+    for ci, csz in enumerate(("1", "2", "3", "4", "6", "8", "9")):
+        raw_val = by_csz.get(csz)
+        if isinstance(raw_val, Mapping):
+            val = float(raw_val.get("count") or 0.0)
+        else:
+            val = float(raw_val or 0.0)
+        s96[57 + ci] = min(1.0, val / 20.0)
+
+    # 64:76 -> P2..P4 dynamic opponent posteriors (9) + 3 aggregate pressures
+    post_raw = _as_dict(snap.get("opponent_posteriors") or {})
+    idx = 64
+    agg_probs = [0.0, 0.0, 0.0]
+    max_sniper = 0.0
+    for seat in (2, 3, 4):
+        seat_post = _as_dict(post_raw.get(seat) or post_raw.get(str(seat)) or {})
+        for si, skey in enumerate(STYLE_KEYS):
+            p = float(seat_post.get(skey, 1.0 / 3.0))
+            p = max(0.0, min(1.0, p))
+            s96[idx + si] = p
+            agg_probs[si] += p / 3.0
+            if skey == "stealth_sniper" and p > max_sniper:
+                max_sniper = p
+        idx += 3
+    s96[73] = agg_probs[0]
+    s96[74] = agg_probs[1]
+    s96[75] = max_sniper
+
+    # 76:84 -> S2 valuation quantiles normalized by interval scale
+    s2q = _as_dict(snap.get("s2_quantiles") or {})
+    for qi, qkey in enumerate(
+        ("expected", "median", "p10", "p25", "p75", "p90", "known_expected")
+    ):
+        s96[76 + qi] = min(5.0, max(0.0, float(s2q.get(qkey) or 0.0) / scale))
+    s96[83] = min(1.5, max(0.0, float(s2q.get("unknown_cells") or 0.0) / 120.0))
+
+    # 84:96 -> 10x12 spatial topology features
+    grid = _normalize_board_grid(snap.get("board_grid"))
+    s96[84:96] = extract_board_topology_features(grid)
+
+    state_vec = s96[None, None, :]
+    query_vecs = np.asarray(q_v3, dtype=np.float32)
+    board_tensor = (grid / 12.0)[None, None, :, :]
+    flat_vec = np.concatenate(
+        [s96, query_vecs.reshape(-1)], axis=0
+    )[None, :].astype(np.float32)
+    return {
+        "state_vec": state_vec,
+        "query_vecs": query_vecs,
+        "board_grid": board_tensor,
+        "flat_vec": flat_vec,
+    }

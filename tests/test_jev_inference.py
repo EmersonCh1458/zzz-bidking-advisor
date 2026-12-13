@@ -386,7 +386,7 @@ class ClueBiasRemovalTest(unittest.TestCase):
         self.assertEqual(s1["max_wtp"], s2["max_wtp"])
         self.assertEqual(s1["action"], s2["action"])
 
-    def test_final_bid_still_blends_system1_valuation(self) -> None:
+    def test_final_bid_preserves_system2_objective_valuation(self) -> None:
         with patch(
             "zzz_auction.jev_inference.predict_snapshot", return_value=_fake_s1()
         ):
@@ -394,7 +394,7 @@ class ClueBiasRemovalTest(unittest.TestCase):
         with patch("zzz_auction.jev_inference.predict_snapshot", return_value=None):
             s2 = advise_final_bid(_state(), _prediction())
         self.assertEqual(s1["decision_route"], "S1")
-        self.assertNotEqual(s1["expected_value"], s2["expected_value"])
+        self.assertEqual(s1["expected_value"], s2["expected_value"])
 
 
 if __name__ == "__main__":

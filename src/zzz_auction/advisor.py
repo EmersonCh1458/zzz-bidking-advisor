@@ -555,7 +555,27 @@ def _append_unique(target: List[str], items: Iterable[str]) -> None:
             target.append(item)
 
 
-def _system1_context(state: MatchState):
+def _s2_quantiles_from_prediction(
+    prediction: Optional[PredictionResult],
+) -> Optional[Dict[str, float]]:
+    if prediction is None:
+        return None
+    return {
+        "expected": float(prediction.expected_total),
+        "median": float(prediction.median_total),
+        "p10": float(prediction.p10),
+        "p25": float(prediction.p25),
+        "p75": float(prediction.p75),
+        "p90": float(prediction.p90),
+        "known_expected": float(prediction.known_expected),
+        "unknown_cells": float(prediction.unknown_cells),
+    }
+
+
+def _system1_context(
+    state: MatchState,
+    prediction: Optional[PredictionResult] = None,
+):
     """Run S1 once per frame; any failure silently means S2.
 
     Imported lazily so tests and deployments without the ONNX runtime (or
@@ -563,8 +583,12 @@ def _system1_context(state: MatchState):
     """
     try:
         from .jev_inference import predict_snapshot
+        from .policy import infer_dynamic_opponent_posteriors
 
-        packet = state.to_jev_packet()
+        packet = state.to_jev_packet(
+            opponent_posteriors=infer_dynamic_opponent_posteriors(state),
+            s2_quantiles=_s2_quantiles_from_prediction(prediction),
+        )
         result = predict_snapshot(packet)
         route = resolve_system_route(packet, result, state.parse_confidence)
         return packet, result, route
@@ -592,7 +616,7 @@ def advise_clue_buy(
     """Pick the best personal clue to buy during the 28s buy phase."""
     econ = economics or load_venue_economics(state.venue)
     cons = constraints or _constraints_for_state(state)
-    _, jev_result, route = _system1_context(state)
+    _, jev_result, route = _system1_context(state, prediction)
     cards = [
         o
         for o in (offers if offers is not None else state.round_offers)
@@ -738,7 +762,7 @@ def advise_clue_auction(
     """Advise on the 20s clue auction (three BID cards, locked lead)."""
     econ = economics or load_venue_economics(state.venue)
     cons = constraints or _constraints_for_state(state)
-    _, jev_result, route = _system1_context(state)
+    _, jev_result, route = _system1_context(state, prediction)
     cards = [o for o in state.round_offers if o.offer_type == "auction"]
     target = offer or (cards[0] if cards else None)
     if target is None:
@@ -845,9 +869,7 @@ def advise_final_bid(
     econ = economics or load_venue_economics(state.venue)
     if final_state is not None and state.final_bid_state is not final_state:
         state = state.model_copy(update={"final_bid_state": final_state})
-    _, jev_result, route = _system1_context(state)
-    if route.uses_system1:
-        prediction = blend_system1_valuation(prediction, jev_result)
+    _, jev_result, route = _system1_context(state, prediction)
     risk = outline_risk or summarize_outline_risk(state, prediction)
     plan = plan_final_bid(prediction, state, econ, outline_risk=risk)
     panel = state.final_bid_state or FinalBidState()
@@ -924,7 +946,7 @@ def build_advice(
         simulations=0,
         effective_sample_size=0,
     )
-    _, jev_result, route = _system1_context(state)
+    _, jev_result, route = _system1_context(state, prediction)
 
     outline_risk = summarize_outline_risk(state, prediction)
     clue_buy = (
@@ -1151,7 +1173,7 @@ def build_final_advice(
     a subset with the same keys the HUD reads during the final phase.
     """
     econ = economics or load_venue_economics(state.venue)
-    _, jev_result, route = _system1_context(state)
+    _, jev_result, route = _system1_context(state, prediction)
     outline_risk = summarize_outline_risk(state, prediction)
     final = advise_final_bid(
         state, prediction, state.final_bid_state, econ, outline_risk=outline_risk

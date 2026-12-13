@@ -9,11 +9,18 @@ logic can be unit-tested and replayed by the offline simulator.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from .hero_skills import canonical_slug
-from .models import ClueOffer, MatchEvent, PlayerBehaviorSummary
+from .models import ClueOffer, FinalBidState, MatchEvent, PlayerBehaviorSummary
+
+_VENUE_SNIPE_COSTS: Dict[str, Dict[int, int]] = {
+    "fuhao": {2: 300_000, 3: 200_000, 4: 100_000},
+    "xingui": {2: 150_000, 3: 100_000, 4: 50_000},
+    "dazhong": {2: 30_000, 3: 20_000, 4: 10_000},
+}
 
 # Characters whose skills create extra clues; the counters are consumed by the
 # advisor and exported in the Jev state packet.
@@ -40,6 +47,10 @@ class BehaviorAccountant:
     prev_offers: Dict[int, dict] = field(default_factory=dict)
     last_round: int = 0
     last_phase: str = ""
+    prev_final_bids: Dict[int, int] = field(default_factory=dict)
+    auction_card_leaders: Dict[int, Tuple[int, int]] = field(default_factory=dict)
+    auction_round_participants: Set[int] = field(default_factory=set)
+    sniped_recorded: Set[Tuple[int, int]] = field(default_factory=set)
 
     def reset(self) -> None:
         self.events = []
@@ -49,6 +60,10 @@ class BehaviorAccountant:
         self.prev_offers = {}
         self.last_round = 0
         self.last_phase = ""
+        self.prev_final_bids = {}
+        self.auction_card_leaders = {}
+        self.auction_round_participants = set()
+        self.sniped_recorded = set()
 
     def _summary(
         self, seat: int, character_slug: Optional[str]
@@ -97,7 +112,12 @@ class BehaviorAccountant:
         row = self._summary(seat, character_slug)
         if cost_delta:
             row.spent_est += int(cost_delta)
-        if event_type in ("buy_clue", "snipe_rush"):
+        if event_type == "snipe_rush":
+            row.clues_won += 1
+            row.known_clue_count += 1
+            if round_num and int(round_num) not in row.sniped_rounds:
+                row.sniped_rounds.append(int(round_num))
+        elif event_type == "buy_clue":
             row.clues_won += 1
             row.known_clue_count += 1
         elif event_type in ("bid_clue", "lock_clue"):
@@ -130,6 +150,8 @@ class BehaviorAccountant:
         sunk_cost: int,
         seat_characters: Optional[Sequence[Optional[str]]] = None,
         snipe_seat: Optional[int] = None,
+        final_bid_state: Optional[FinalBidState] = None,
+        venue: str = "",
     ) -> List[MatchEvent]:
         """Consume one parsed frame and return any newly emitted events."""
         chars: List[Optional[str]] = list(seat_characters or [None, None, None, None])
@@ -138,6 +160,35 @@ class BehaviorAccountant:
             self._summary(seat, chars[seat - 1])
 
         new_events: List[MatchEvent] = []
+
+        if self.last_phase == "线索拍卖" and phase != "线索拍卖":
+            for card_idx, (seat, bid) in list(self.auction_card_leaders.items()):
+                if seat in (2, 3, 4) and bid > 0:
+                    new_events.append(
+                        self._emit(
+                            round_num=self.last_round or round_num,
+                            phase="线索拍卖",
+                            seat=seat,
+                            character_slug=chars[seat - 1],
+                            event_type="buy_clue",
+                            card_index=card_idx,
+                            cost_delta=bid,
+                            target_bid=bid,
+                        )
+                    )
+            for seat in (2, 3, 4):
+                if seat not in self.auction_round_participants:
+                    new_events.append(
+                        self._emit(
+                            round_num=self.last_round or round_num,
+                            phase="线索拍卖",
+                            seat=seat,
+                            character_slug=chars[seat - 1],
+                            event_type="pass",
+                        )
+                    )
+            self.auction_card_leaders.clear()
+            self.auction_round_participants.clear()
 
         if round_num > self.last_round:
             # One public clue is revealed to every seat at the start of a round.
@@ -170,26 +221,48 @@ class BehaviorAccountant:
                     target_bid=sunk if event_type == "final_bid" else None,
                 )
             )
+            if event_type == "snipe_rush" and round_num > 0:
+                self.sniped_recorded.add((int(round_num), 1))
             self.prev_sunk = sunk
         elif sunk < self.prev_sunk:
             self.prev_sunk = sunk
 
-        if phase == "抢拍阶段" and snipe_seat and phase != self.last_phase:
+        if (
+            snipe_seat is not None
+            and round_num >= 2
+            and phase in ("线索购买", "抢拍阶段")
+        ):
             seat = max(1, min(4, int(snipe_seat)))
-            new_events.append(
-                self._emit(
-                    round_num=round_num,
-                    phase=phase,
-                    seat=seat,
-                    character_slug=chars[seat - 1],
-                    event_type="snipe_rush",
+            snipe_key = (int(round_num), seat)
+            if snipe_key not in self.sniped_recorded:
+                self.sniped_recorded.add(snipe_key)
+                snipe_cost = (
+                    0
+                    if seat == 1
+                    else _VENUE_SNIPE_COSTS.get(str(venue or ""), {}).get(
+                        int(round_num), 0
+                    )
                 )
-            )
+                new_events.append(
+                    self._emit(
+                        round_num=round_num,
+                        phase=phase,
+                        seat=seat,
+                        character_slug=chars[seat - 1],
+                        event_type="snipe_rush",
+                        cost_delta=snipe_cost,
+                        target_bid=snipe_cost or None,
+                    )
+                )
 
         for offer in offers:
             prev = self.prev_offers.get(offer.card_index, {})
             leader = offer.current_bidder_seat
             if leader is not None and 1 <= leader <= 4:
+                if phase == "线索拍卖":
+                    bid_amt = int(offer.current_bid or offer.high_bid or offer.price or 0)
+                    self.auction_card_leaders[offer.card_index] = (leader, bid_amt)
+                    self.auction_round_participants.add(leader)
                 changed_leader = prev.get("leader") != leader
                 new_bid = offer.current_bid and offer.current_bid != prev.get("bid")
                 if changed_leader or (new_bid and leader != 1):
@@ -218,6 +291,12 @@ class BehaviorAccountant:
                 )
             if offer.purchased and not prev.get("purchased"):
                 buyer = leader or 1
+                self.auction_card_leaders.pop(offer.card_index, None)
+                buy_cost = (
+                    0
+                    if buyer == 1
+                    else int(offer.current_bid or offer.high_bid or offer.price or 0)
+                )
                 new_events.append(
                     self._emit(
                         round_num=round_num,
@@ -226,7 +305,7 @@ class BehaviorAccountant:
                         character_slug=chars[buyer - 1],
                         event_type="buy_clue",
                         card_index=offer.card_index,
-                        cost_delta=0 if buyer != 1 else offer.price,
+                        cost_delta=buy_cost,
                         target_bid=offer.high_bid or None,
                     )
                 )
@@ -236,6 +315,29 @@ class BehaviorAccountant:
                 "locked": offer.locked,
                 "purchased": offer.purchased,
             }
+
+        if final_bid_state is not None:
+            for row in final_bid_state.rankings or []:
+                if not row.player_verified or row.is_self or int(row.bid or 0) <= 0:
+                    continue
+                match = re.search(r"([2-4])\s*P", str(row.player or ""), re.IGNORECASE)
+                if not match:
+                    continue
+                seat = int(match.group(1))
+                bid_val = int(row.bid)
+                if bid_val > self.prev_final_bids.get(seat, 0):
+                    self.prev_final_bids[seat] = bid_val
+                    new_events.append(
+                        self._emit(
+                            round_num=round_num,
+                            phase=phase,
+                            seat=seat,
+                            character_slug=chars[seat - 1],
+                            event_type="final_bid",
+                            cost_delta=0,
+                            target_bid=bid_val,
+                        )
+                    )
 
         self.last_phase = phase
         self.events = self.events[-400:]

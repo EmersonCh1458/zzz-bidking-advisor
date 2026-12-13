@@ -387,6 +387,7 @@ class Runtime:
     items: List[Item]
     true_value: int
     seats: Dict[int, SeatState]
+    item_boxes: Dict[int, Tuple[int, int, int, int]] = field(default_factory=dict)
     round_num: int = 1
     phase: str = "线索购买"
     sunk_cost: int = 0
@@ -421,6 +422,7 @@ class Runtime:
             sim_cfg=self.sim_cfg,
             items=self.items,
             true_value=self.true_value,
+            item_boxes=self.item_boxes,
             seats={
                 k: SeatState(
                     seat=v.seat,
@@ -464,6 +466,47 @@ class Runtime:
             done=self.done,
             info=dict(self.info),
         )
+
+
+def _pack_items_to_board(
+    items: List[Item],
+    rng: random.Random,
+) -> Dict[int, Tuple[int, int, int, int]]:
+    """Deterministically pack sampled items onto a 10x12 grid."""
+    occ = [[False] * 12 for _ in range(10)]
+    boxes: Dict[int, Tuple[int, int, int, int]] = {}
+    order = sorted(
+        range(len(items)),
+        key=lambda idx: (-items[idx].occupied_cells, -items[idx].rows, idx),
+    )
+    for idx in order:
+        it = items[idx]
+        rh = max(1, min(10, int(it.rows)))
+        cw = max(1, min(12, int(it.cols)))
+        candidates: List[Tuple[int, int]] = []
+        for r in range(10 - rh + 1):
+            for c in range(12 - cw + 1):
+                if all(not occ[rr][cc] for rr in range(r, r + rh) for cc in range(c, c + cw)):
+                    candidates.append((r, c))
+        if candidates:
+            r0, c0 = rng.choice(candidates)
+            for rr in range(r0, r0 + rh):
+                for cc in range(c0, c0 + cw):
+                    occ[rr][cc] = True
+            boxes[idx] = (r0, c0, r0 + rh - 1, c0 + cw - 1)
+            continue
+        # Fallback: first free single cell if tight packing overflows
+        placed = False
+        for r in range(10):
+            for c in range(12):
+                if not occ[r][c]:
+                    occ[r][c] = True
+                    boxes[idx] = (r, c, r, c)
+                    placed = True
+                    break
+            if placed:
+                break
+    return boxes
 
 
 def dividend_25(winner_all_in: int, true_value: int) -> int:
@@ -740,6 +783,7 @@ class SimEngineV2:
             sim_cfg=self.sim_cfg,
             items=items,
             true_value=true_value,
+            item_boxes=_pack_items_to_board(items, rng),
             seats=seats,
         )
         self._recompute_ref_interval()
@@ -1275,11 +1319,31 @@ class SimEngineV2:
         full_cnt = 0
         detected_cells = 0
         by_cell_size: Dict[str, int] = {}
+        board_grid: List[List[int]] = [[0] * 12 for _ in range(10)]
         for i, it in enumerate(self.rt.items):
             kd = self.rt.known_dims.get(i, set())
             if not kd:
                 continue
             detected_cells += it.occupied_cells
+            has_outline = ("outline" in kd) or ("full" in kd)
+            if not has_outline:
+                code = 1
+            elif "full" in kd:
+                code = 7 + max(1, min(5, int(it.quality)))
+            elif "quality" in kd:
+                code = 2 + max(1, min(5, int(it.quality)))
+            else:
+                code = 2
+            box = self.rt.item_boxes.get(i)
+            if box is not None:
+                r0, c0, r1, c1 = box
+                if not has_outline:
+                    board_grid[r0][c0] = max(board_grid[r0][c0], code)
+                else:
+                    for rr in range(r0, r1 + 1):
+                        for cc in range(c0, c1 + 1):
+                            if code > board_grid[rr][cc]:
+                                board_grid[rr][cc] = code
             if "outline" in kd or "full" in kd:
                 solid += 1
                 if (
@@ -1302,6 +1366,18 @@ class SimEngineV2:
             if "cell_size" in kd or "outline" in kd or "full" in kd:
                 ck = str(it.occupied_cells)
                 by_cell_size[ck] = by_cell_size.get(ck, 0) + 1
+        total_cells = sum(it.occupied_cells for it in self.rt.items)
+        span = max(1.0, float(self.rt.ref_max - self.rt.ref_min))
+        s2_quantiles = {
+            "expected": float(self.rt.ref_min) + 0.50 * span,
+            "median": float(self.rt.ref_min) + 0.50 * span,
+            "p10": float(self.rt.ref_min) + 0.10 * span,
+            "p25": float(self.rt.ref_min) + 0.25 * span,
+            "p75": float(self.rt.ref_min) + 0.75 * span,
+            "p90": float(self.rt.ref_min) + 0.90 * span,
+            "known_expected": float(known_val),
+            "unknown_cells": float(max(0, total_cells - detected_cells)),
+        }
         return {
             "seat_characters": [self.rt.seats[s].slug for s in (1, 2, 3, 4)],
             "venue": self.rt.venue,
@@ -1325,9 +1401,12 @@ class SimEngineV2:
                 "exhausted_qualities": list(self.rt.exhausted_qualities),
                 "exhausted_categories": list(self.rt.exhausted_categories),
                 "total_items": self.rt.known_total_items or len(self.rt.items),
-                "total_cells": sum(it.occupied_cells for it in self.rt.items),
+                "total_cells": total_cells,
                 "detected_cells": detected_cells,
             },
+            "board_grid": board_grid,
+            "opponent_posteriors": self._observable_opponent_posteriors(),
+            "s2_quantiles": s2_quantiles,
             "players_behavior": [
                 {
                     "seat": s,
@@ -1342,6 +1421,45 @@ class SimEngineV2:
             "clue_offers": [c.to_dict() for c in self.rt.offers],
             "recent_events": list(self.rt.events[-40:]),
         }
+
+    def _observable_opponent_posteriors(self) -> Dict[int, Dict[str, float]]:
+        """Observable-only P2..P4 style posteriors aligned with policy.py."""
+        online_w = min(1.0, max(0.0, (int(self.rt.round_num or 1) - 1) / 3.0))
+        rec_cap = float(self.rt.venue_cfg.get("recommended_capital", 4000000))
+        out: Dict[int, Dict[str, float]] = {}
+        for seat in (2, 3, 4):
+            st = self.rt.seats[seat]
+            evs = [ev for ev in self.rt.events if int(ev.get("seat") or 0) == seat]
+            tot = max(1.0, float(len(evs)))
+            bids = sum(
+                1 for ev in evs if ev.get("event_type") in ("bid_clue", "lock_clue")
+            )
+            passes = sum(1 for ev in evs if ev.get("event_type") == "pass")
+            snipes = sum(1 for ev in evs if ev.get("event_type") == "snipe_rush")
+            finals = sum(1 for ev in evs if ev.get("event_type") == "final_bid")
+            spend_p = min(1.0, float(st.spent_est) / max(1.0, rec_cap * 0.5))
+            clue_p = min(1.0, float(st.clues_won) / 4.0)
+            snipe_p = min(1.0, float(len(st.sniped_rounds)) / 2.0)
+
+            w_agg = 0.33 + online_w * (
+                0.55 * (bids / tot)
+                + 0.30 * spend_p
+                + 0.18 * clue_p
+                + 0.22 * min(1.0, float(finals))
+            )
+            w_div = 0.34 + online_w * (
+                0.55 * (passes / tot) + 0.25 * (1.0 - spend_p) + 0.15 * (1.0 - clue_p)
+            )
+            w_snp = 0.33 + online_w * (
+                0.60 * snipe_p + 0.30 * min(1.0, float(snipes)) + 0.20 * min(1.0, float(finals))
+            )
+            denom = max(1e-6, w_agg + w_div + w_snp)
+            out[seat] = {
+                "aggressive_bidder": round(w_agg / denom, 4),
+                "dividend_camper": round(w_div / denom, 4),
+                "stealth_sniper": round(w_snp / denom, 4),
+            }
+        return out
 
     def policy_action(self, policy_name: str = "balanced") -> Dict[str, Any]:
         """Mixed rollout policy pool to prevent single-heuristic echo chamber."""
@@ -1431,9 +1549,16 @@ class SimEngineV2:
         card_snipe = [0.0, 0.0, 0.0]
         card_mask = [0.0, 0.0, 0.0]
         card_ev = [0.0, 0.0, 0.0]
+        card_mean_net = [0.0, 0.0, 0.0]
+        card_win_probs = [0.0, 0.0, 0.0]
+        snipe_ev_delta = 0.0
+        snipe_pos_prob = 0.5
+        snipe_mean_net = 0.0
 
-        def _rollout_crn(act: Dict[str, Any]) -> Tuple[List[float], float, float]:
-            nets, snipes = [], []
+        def _rollout_crn(
+            act: Dict[str, Any],
+        ) -> Tuple[List[float], float, float, float, float]:
+            nets, snipes, wins, divs = [], [], [], []
             for k in range(rollouts):
                 self.rt = base_rt.fast_clone(random.Random(crn_seeds[k]))
                 pol = crn_pols[k]
@@ -1442,17 +1567,26 @@ class SimEngineV2:
                 while not self.rt.done and guard < 40:
                     self.step(self.policy_action(pol))
                     guard += 1
-                nets.append(float(self.rt.info.get("self_net", 0.0)))
+                s_net = float(self.rt.info.get("self_net", 0.0))
+                w_seat = int(self.rt.info.get("winner_seat") or 0)
+                nets.append(s_net)
                 snipes.append(1.0 if self.rt.info.get("snipe_happened") else 0.0)
-            abs_pos_p = sum(1 for n in nets if n > 0) / max(1, len(nets))
-            snp_p = sum(snipes) / max(1, len(snipes))
-            return nets, abs_pos_p, snp_p
+                wins.append(1.0 if w_seat == 1 else 0.0)
+                divs.append(1.0 if (w_seat != 1 and s_net > 0.0) else 0.0)
+            n = max(1, len(nets))
+            return (
+                nets,
+                sum(1 for x in nets if x > 0) / n,
+                sum(snipes) / n,
+                sum(wins) / n,
+                sum(divs) / n,
+            )
 
         def _adv_prob(ev_delta: float, tau: float) -> float:
             z = max(-12.0, min(12.0, float(ev_delta) / max(1.0, float(tau))))
             return 1.0 / (1.0 + math.exp(-z))
 
-        pass_nets, _, _ = _rollout_crn({"type": "pass"})
+        pass_nets, _, _, _, pass_div_prob = _rollout_crn({"type": "pass"})
         pass_ev = sum(pass_nets) / max(1, len(pass_nets))
         rec_cap = float(base_rt.venue_cfg.get("recommended_capital", 4000000))
 
@@ -1468,7 +1602,7 @@ class SimEngineV2:
                         "amount": offer.price * 3,
                     }
                     cost_ref = float(max(1000, offer.price * 3))
-                nets, abs_pos_p, snp_p = _rollout_crn(act)
+                nets, abs_pos_p, snp_p, win_p, _ = _rollout_crn(act)
                 ev_delta = sum(nets[k] - pass_nets[k] for k in range(rollouts)) / max(
                     1, rollouts
                 )
@@ -1478,6 +1612,22 @@ class SimEngineV2:
                 card_snipe[ci] = round(snp_p, 4)
                 card_mask[ci] = 1.0
                 card_ev[ci] = round(ev_delta, 1)
+                card_mean_net[ci] = round(sum(nets) / max(1, len(nets)), 1)
+                card_win_probs[ci] = round(win_p, 4)
+            if base_rt.phase == "线索购买" and base_rt.round_num >= 2:
+                s_nets, _, _, _, _ = _rollout_crn({"type": "snipe"})
+                snipe_mean_net = sum(s_nets) / max(1, len(s_nets))
+                snipe_ev_delta = sum(
+                    s_nets[k] - pass_nets[k] for k in range(rollouts)
+                ) / max(1, rollouts)
+                scost = float(
+                    base_rt.venue_cfg.get("early_bid_costs", {}).get(
+                        str(base_rt.round_num), 100000
+                    )
+                )
+                snipe_pos_prob = _adv_prob(
+                    snipe_ev_delta, max(scost * 0.5, rec_cap * 0.02)
+                )
         elif base_rt.phase == "最终拍卖":
             steps = list(base_rt.venue_cfg["positive_steps"])
             min_open = int(base_rt.venue_cfg["final_min_bid"])
@@ -1495,7 +1645,7 @@ class SimEngineV2:
                     {"type": "final_bid", "amount": b2},
                 ]
             ):
-                nets, abs_pos_p, snp_p = _rollout_crn(act)
+                nets, abs_pos_p, snp_p, win_p, _ = _rollout_crn(act)
                 ev_delta = sum(nets[k] - pass_nets[k] for k in range(rollouts)) / max(
                     1, rollouts
                 )
@@ -1504,6 +1654,8 @@ class SimEngineV2:
                 card_snipe[ci] = round(snp_p, 4)
                 card_mask[ci] = 1.0
                 card_ev[ci] = round(ev_delta, 1)
+                card_mean_net[ci] = round(sum(nets) / max(1, len(nets)), 1)
+                card_win_probs[ci] = round(win_p, 4)
 
         self.rt = base_rt
         return {
@@ -1512,7 +1664,13 @@ class SimEngineV2:
             "card_snipe_probs": card_snipe,
             "card_mask": card_mask,
             "card_ev_delta": card_ev,
+            "card_mean_net": card_mean_net,
+            "card_win_probs": card_win_probs,
             "pass_ev": round(pass_ev, 1),
+            "pass_dividend_prob": round(pass_div_prob, 4),
+            "snipe_ev_delta": round(snipe_ev_delta, 1),
+            "snipe_pos_prob": round(snipe_pos_prob, 4),
+            "snipe_mean_net": round(snipe_mean_net, 1),
         }
 
 
@@ -1563,11 +1721,20 @@ def _worker_chunk(
                     "card_snipe_probs": cf["card_snipe_probs"],
                     "card_mask": cf["card_mask"],
                     "card_ev_delta": cf["card_ev_delta"],
+                    "card_mean_net": cf["card_mean_net"],
+                    "card_win_probs": cf["card_win_probs"],
+                    "pass_ev": cf["pass_ev"],
+                    "pass_dividend_prob": cf["pass_dividend_prob"],
+                    "snipe_ev_delta": cf["snipe_ev_delta"],
+                    "snipe_pos_prob": cf["snipe_pos_prob"],
+                    "snipe_mean_net": cf["snipe_mean_net"],
                     "score_bucket": bucketize(true_val, rmin, rmax),
                     "choice_bucket": bucketize(opp_top, rmin, rmax),
                     "true_value": true_val,
                     "final_top": opp_top,
                     "self_net": int(info.get("self_net", 0)),
+                    "winner_seat": int(info.get("winner_seat") or 0),
+                    "snipe_happened": bool(info.get("snipe_happened")),
                 },
             }
             lines.append(json.dumps(row, ensure_ascii=False))

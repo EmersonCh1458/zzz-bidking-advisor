@@ -14,6 +14,7 @@ All recognition remains read-only.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -882,6 +883,7 @@ class BoardVisionParser(BoardGridMixin):
         offers: List[ClueOffer] = []
         f720 = self._f720(frame_bgr)
         gray = cv2.cvtColor(f720, cv2.COLOR_BGR2GRAY)
+        hsv720 = cv2.cvtColor(f720, cv2.COLOR_BGR2HSV)
         card_texts = [""] * len(cards)
         price_texts = [""] * len(cards)
         for index, roi in enumerate(cards):
@@ -932,6 +934,15 @@ class BoardVisionParser(BoardGridMixin):
                 else:
                     detected = "buy"
             offer = parse_offer_text(text, card_index=index + 1, offer_type=detected)
+            roi = tuple(int(value) for value in cards[index])
+            if offer.quality is None:
+                star = self._card_star_from_icon(hsv720, roi)
+                if star is not None:
+                    offer.quality = star
+            if detected == "buy":
+                if self._buy_card_purchased(hsv720, roi):
+                    offer.purchased = True
+                self._apply_buy_text_flags(offer, price_texts[index])
             if offer.price <= 0 and offer.current_bid <= 0:
                 candidates: List[int] = []
                 for source, price_strip in ((price_texts[index], True), (text, False)):
@@ -961,26 +972,153 @@ class BoardVisionParser(BoardGridMixin):
             self._fill_leader_seats(frame_bgr, cards, offers)
         return offers
 
+    @staticmethod
+    def _card_star_from_icon(
+        hsv_720: np.ndarray, roi: Iterable[float]
+    ) -> Optional[int]:
+        """Infer the star tier from the coloured icon on a clue card."""
+        x0, y0, x1, y1 = (int(value) for value in roi)
+        icon = hsv_720[y0 + 22 : y0 + 72, x0 + 28 : x0 + 88]
+        if icon.size == 0:
+            return None
+        saturated = (icon[:, :, 1] > 80) & (icon[:, :, 2] > 70)
+        if float(saturated.mean()) >= 0.08:
+            hue = float(np.median(icon[:, :, 0][saturated]))
+            if hue <= 14 or hue >= 165:
+                return 6
+            if 15 <= hue <= 36:
+                return 5
+            if 125 <= hue <= 164:
+                return 4
+            if 95 <= hue <= 124:
+                return 3
+            if 45 <= hue <= 92:
+                return 2
+        if float((icon[:, :, 2] > 110).mean()) >= 0.12:
+            return 1
+        return None
+
+    @staticmethod
+    def _buy_card_purchased(hsv_720: np.ndarray, roi: Iterable[float]) -> bool:
+        """Detect the green checkmark drawn over a sold buy-card."""
+        x0, y0, x1, y1 = (int(value) for value in roi)
+        strip = hsv_720[y0 + 45 : y1 - 5, x1 - 75 : x1 - 5]
+        if strip.size == 0:
+            return False
+        mask = (
+            (strip[:, :, 0] >= 45)
+            & (strip[:, :, 0] <= 85)
+            & (strip[:, :, 1] > 120)
+            & (strip[:, :, 2] > 100)
+        )
+        return int(mask.sum()) >= 250
+
+    @staticmethod
+    def _apply_buy_text_flags(offer: ClueOffer, price_text: str) -> None:
+        """Read the buy-card button strip for sold/locked wording."""
+        text = price_text or ""
+        if re.search(r"已购|已售|已拍下|已拍得|已获得|SOLD", text, re.IGNORECASE):
+            offer.purchased = True
+        if re.search(r"已锁定|锁定|不可切换|已被领先", text):
+            offer.locked = True
+
+    @staticmethod
+    def _leader_seat_from_badge(
+        hsv_720: np.ndarray, roi: Iterable[float]
+    ) -> Optional[int]:
+        """Map the coloured leader circle (1P~4P) to a seat via HSV."""
+        x0, y0, x1, y1 = (int(value) for value in roi)
+        circle = hsv_720[y0 + 58 : y0 + 94, x0 + 118 : x0 + 162]
+        if circle.size == 0:
+            return None
+        mask = (circle[:, :, 1] > 110) & (circle[:, :, 2] > 100)
+        if int(mask.sum()) < 60:
+            return None
+        hue = float(np.median(circle[:, :, 0][mask]))
+        if hue <= 14 or hue >= 165:
+            return 1
+        if 15 <= hue <= 40:
+            return 2
+        if 125 <= hue <= 164:
+            return 3
+        if 95 <= hue <= 124:
+            return 4
+        return None
+
     def _fill_leader_seats(
         self,
         frame_bgr: np.ndarray,
         cards: Iterable[Iterable[float]],
         offers: List[ClueOffer],
     ) -> None:
+        f720 = self._f720(frame_bgr)
+        hsv720 = cv2.cvtColor(f720, cv2.COLOR_BGR2HSV)
         for offer, roi in zip(offers, cards):
+            x0, y0, x1, y1 = (int(value) for value in roi)
             if offer.current_bidder_seat is None and offer.leader:
                 match = re.search(r"([1-4])\s*[Pp]", offer.leader)
                 if match:
                     offer.current_bidder_seat = int(match.group(1))
-            if offer.current_bidder_seat is None:
-                x0, y0, x1, y1 = (int(value) for value in roi)
+            if offer.current_bidder_seat is not None:
+                continue
+            seat = self._leader_seat_from_badge(hsv720, (x0, y0, x1, y1))
+            if seat is not None:
+                offer.current_bidder_seat = seat
+                offer.leader = f"{seat}P"
+                # The true bid pill sits in the middle of the card's text
+                # pane, left of the leader circle; read it alongside the
+                # seat badge so OCR text parsing is not the only source.
+                bid_text = self._ocr_text_nodet(
+                    frame_bgr, (x0 + 150, y0 + 60, x0 + 255, y0 + 92)
+                )
+                value = _parse_value(bid_text)
+                if value is not None and 500 <= value <= 50_000_000:
+                    offer.current_bid = int(value)
+                    offer.high_bid = max(offer.high_bid, int(value))
+                continue
+            badge = self._ocr_text_nodet(
+                frame_bgr, (x0 + 120, y0 + 58, x0 + 275, y0 + 94)
+            )
+            match = re.search(r"([1-4])\s*[Pp]", badge or "")
+            if not match:
                 badge = self._ocr_text_nodet(
                     frame_bgr, (x1 - 132, y0 + 36, x1 - 4, min(y1 - 34, y0 + 130))
                 )
                 match = re.search(r"([1-4])\s*[Pp]", badge or "")
-                if match:
-                    offer.current_bidder_seat = int(match.group(1))
-                    offer.leader = f"{offer.current_bidder_seat}P"
+            if match:
+                offer.current_bidder_seat = int(match.group(1))
+                offer.leader = f"{offer.current_bidder_seat}P"
+
+    def parse_snipe_seat(
+        self, frame_bgr: np.ndarray, round_num: int, phase: str
+    ) -> Optional[int]:
+        """Return the seat showing the yellow snipe bell (R2~R4 only)."""
+        if int(round_num or 0) < 2:
+            return None
+        if phase not in ("线索购买", "抢拍阶段"):
+            return None
+        f720 = self._f720(frame_bgr)
+        hsv = cv2.cvtColor(f720, cv2.COLOR_BGR2HSV)
+        seat_ranges = ((95, 145), (208, 258), (322, 372), (436, 486))
+        best_seat: Optional[int] = None
+        best_count = 0
+        for seat, (y0, y1) in enumerate(seat_ranges, start=1):
+            box = hsv[y0:y1, 112:148]
+            if box.size == 0:
+                continue
+            mask = (
+                (box[:, :, 0] >= 15)
+                & (box[:, :, 0] <= 38)
+                & (box[:, :, 1] > 110)
+                & (box[:, :, 2] > 140)
+            )
+            count = int(mask.sum())
+            if count > best_count:
+                best_count = count
+                best_seat = seat
+        if best_count >= 220:
+            return best_seat
+        return None
 
     def parse_final_bid_state(
         self,
@@ -1781,6 +1919,8 @@ class MatchStateTracker:
         self.state = MatchState()
         self._last_revealed_count = 0
         self._last_thumb: Optional[np.ndarray] = None
+        self._last_right_thumb: Optional[np.ndarray] = None
+        self._last_status_thumb: Optional[np.ndarray] = None
         self.last_changed: bool = True
         self._pending_players: Optional[List[PlayerSlot]] = None
         self._roster_slugs: Tuple[str, ...] = ()
@@ -1793,6 +1933,8 @@ class MatchStateTracker:
         self.state = MatchState()
         self._last_revealed_count = 0
         self._last_thumb = None
+        self._last_right_thumb = None
+        self._last_status_thumb = None
         self.last_changed = True
         self._pending_players = None
         self._roster_slugs = ()
@@ -1912,35 +2054,109 @@ class MatchStateTracker:
             f720 = frame_bgr
         else:
             f720 = self.parser._f720(frame_bgr)
-        roi = f720[75:640, 170:1005].copy()
+        roi = f720[75:640, 50:1200].copy()
         thumb = cv2.resize(roi, (64, 36), interpolation=cv2.INTER_AREA).astype(
             np.float32
         )
+        # The right rail carries the clue cards, bid badges and the economy
+        # strip; small price/badge updates rarely move the 64x36 whole-board
+        # thumb past its threshold, so track it separately.
+        track_right = (self.state.phase or "") in (
+            "线索购买",
+            "线索拍卖",
+            "抢拍阶段",
+            "",
+        )
+        right_thumb: Optional[np.ndarray] = None
+        if track_right:
+            right_roi = f720[95:585, 770:1190]
+            if right_roi.size:
+                right_thumb = cv2.resize(
+                    right_roi, (48, 48), interpolation=cv2.INTER_AREA
+                ).astype(np.float32)
+        status_roi = f720[95:500, 110:152]
+        status_thumb: Optional[np.ndarray] = None
+        if status_roi.size:
+            status_thumb = cv2.resize(
+                status_roi, (16, 48), interpolation=cv2.INTER_AREA
+            ).astype(np.float32)
+
         if self._last_thumb is None:
-            self._last_thumb = thumb
+            self._store_thumbs(thumb, right_thumb, status_thumb)
             return True
+
         diff_map = np.abs(thumb - self._last_thumb)
         diff = float(diff_map.mean())
         changed_area = float((diff_map > 8.0).mean())
-        if diff < 1.2 or changed_area < 0.02:
+        main_changed = diff >= 1.2 and changed_area >= 0.02
+
+        right_changed = False
+        if right_thumb is not None:
+            if self._last_right_thumb is None:
+                right_changed = True
+            else:
+                sub_map = np.abs(right_thumb - self._last_right_thumb)
+                sub_diff = float(sub_map.mean())
+                sub_changed_area = float((sub_map > 8.0).mean())
+                right_changed = sub_diff >= 1.0 or sub_changed_area >= 0.008
+
+        status_changed = False
+        if status_thumb is not None:
+            if self._last_status_thumb is None:
+                status_changed = True
+            else:
+                status_changed = (
+                    float(np.abs(status_thumb - self._last_status_thumb).mean()) >= 2.0
+                )
+
+        if not (main_changed or right_changed or status_changed):
             return False
-        self._last_thumb = thumb
+        self._store_thumbs(thumb, right_thumb, status_thumb)
         return True
 
+    def _store_thumbs(
+        self,
+        thumb: Optional[np.ndarray],
+        right_thumb: Optional[np.ndarray],
+        status_thumb: Optional[np.ndarray],
+    ) -> None:
+        self._last_thumb = thumb
+        self._last_right_thumb = right_thumb
+        self._last_status_thumb = status_thumb
+
     def _sync_behavior(
-        self, phase: str, offers: Optional[List[ClueOffer]] = None
+        self,
+        phase: str,
+        offers: Optional[List[ClueOffer]] = None,
+        snipe_seat: Optional[int] = None,
     ) -> None:
         seat_chars: List[Optional[str]] = [None, None, None, None]
         for player in self.state.players:
             if 1 <= int(player.seat) <= 4:
                 seat_chars[int(player.seat) - 1] = player.character_slug
-        self.accountant.observe(
-            round_num=int(self.state.round_num or 0),
-            phase=phase or self.state.phase or "",
-            offers=offers or [],
-            sunk_cost=int(self.state.sunk_cost or 0),
-            seat_characters=seat_chars,
+        kwargs: Dict[str, object] = {
+            "round_num": int(self.state.round_num or 0),
+            "phase": phase or self.state.phase or "",
+            "offers": offers or [],
+            "sunk_cost": int(self.state.sunk_cost or 0),
+            "seat_characters": seat_chars,
+        }
+        extra = {
+            "snipe_seat": snipe_seat,
+            "final_bid_state": self.state.final_bid_state,
+            "venue": self.state.venue or "",
+        }
+        try:
+            params = inspect.signature(self.accountant.observe).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_extra = any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
         )
+        for name, value in extra.items():
+            if accepts_extra or name in params:
+                kwargs[name] = value
+        self.accountant.observe(**kwargs)  # type: ignore[arg-type]
         self.state.events = list(self.accountant.events)
         self.state.behavior = self.accountant.behavior_rows()
 
@@ -2221,7 +2437,18 @@ class MatchStateTracker:
                 if phase in ("线索购买", "线索拍卖", "抢拍阶段")
                 else []
             )
-            self._sync_behavior(phase or "", tracked)
+            snipe_seat: Optional[int] = None
+            if int(self.state.round_num or 0) >= 2 and phase in (
+                "线索购买",
+                "抢拍阶段",
+            ):
+                try:
+                    snipe_seat = self.parser.parse_snipe_seat(
+                        frame_bgr, int(self.state.round_num or 0), phase or ""
+                    )
+                except Exception:
+                    snipe_seat = None
+            self._sync_behavior(phase or "", tracked, snipe_seat=snipe_seat)
         except Exception:
             pass
         self.state.last_updated = now
