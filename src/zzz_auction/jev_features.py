@@ -219,6 +219,12 @@ STYLE_KEYS: Tuple[str, ...] = (
     "stealth_sniper",
 )
 
+VENUE_FINAL_PARAMS: Dict[str, Tuple[float, float, float]] = {
+    "dazhong": (80_000.0, 20_000.0, 100_000.0),
+    "xingui": (250_000.0, 250_000.0, 1_000_000.0),
+    "fuhao": (600_000.0, 500_000.0, 2_000_000.0),
+}
+
 
 def _normalize_board_grid(raw_grid: Any) -> np.ndarray:
     """Coerce ``board_grid`` into a ``(10, 12)`` float32 array in ``[0, 12]``."""
@@ -353,7 +359,31 @@ def encode_snapshot_v6(packet: Any) -> Dict[str, np.ndarray]:
     s96[84:96] = extract_board_topology_features(grid)
 
     state_vec = s96[None, None, :]
-    query_vecs = np.asarray(q_v3, dtype=np.float32)
+    query_vecs = np.asarray(q_v3, dtype=np.float32).copy()
+    if normalize_phase(snap.get("phase")) == "最终拍卖" and not (snap.get("clue_offers") or []):
+        venue = str(snap.get("venue") or "fuhao")
+        min_open, step1, step2 = VENUE_FINAL_PARAMS.get(
+            venue, VENUE_FINAL_PARAMS["fuhao"]
+        )
+        top = float(snap.get("final_top") or 0.0)
+        bids_left = float(snap.get("final_bids_left") if snap.get("final_bids_left") is not None else 5.0)
+        b1 = top + step1 if top > 0.0 else min_open
+        b2 = top + step2 if top > 0.0 else min_open + step1
+        mid_ref = 0.5 * (rmin + rmax) if rmax > rmin else scale
+        action_bids = (0.0, b1, b2)
+        for ci, act_bid in enumerate(action_bids):
+            query_vecs[0, ci, 0] = 1.0
+            query_vecs[0, ci, 1] = float(ci + 1) / 3.0
+            query_vecs[0, ci, 2] = -1.0  # final-phase action slot marker
+            query_vecs[0, ci, 3] = 0.0 if ci == 0 else (0.5 if ci == 1 else 1.0)
+            query_vecs[0, ci, 4] = min(5.0, act_bid / scale)
+            query_vecs[0, ci, 5] = min(5.0, top / scale)
+            query_vecs[0, ci, 6] = 0.0 if ci == 0 else 1.0
+            query_vecs[0, ci, 7] = max(0.0, min(1.0, bids_left / 5.0))
+            query_vecs[0, ci, 8] = (
+                max(-2.0, min(2.0, (mid_ref - act_bid) / scale)) if ci > 0 else 0.0
+            )
+            query_vecs[0, ci, 9] = min(5.0, max(0.0, act_bid - rmin) / scale)
     board_tensor = (grid / 12.0)[None, None, :, :]
     flat_vec = np.concatenate(
         [s96, query_vecs.reshape(-1)], axis=0

@@ -95,7 +95,28 @@ def test_v6_packet_and_encoder_parity() -> None:
 def test_jev_inference_signature_routing() -> None:
     engine = JevInferenceEngine()
     assert engine.available
-    assert engine.protocol == "v3"
+    assert engine.protocol == "v6_dual"
+    pred = engine.infer(_sample_state().to_jev_packet())
+    assert pred is not None
+    assert pred.latency_ms < 30.0
+    assert len(pred.card_positive_prob) == 3
+    assert abs(sum(pred.score_probs) - 1.0) < 1e-4
+
+    # Ambiguity gate: coin-flip tie is ambiguous, clear pass dominance is not
+    clear_raw = [
+        np.array([[[0.501, 0.1], [0.113, 0.1], [0.021, 0.1]]], dtype=np.float32),
+        np.array([[3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+        np.array([[3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+    ]
+    tie_raw = [
+        np.array([[[0.505, 0.1], [0.495, 0.1], [0.485, 0.1]]], dtype=np.float32),
+        clear_raw[1],
+        clear_raw[2],
+    ]
+    clear_pred = engine._parse_outputs(clear_raw, {}, 0.1)
+    tie_pred = engine._parse_outputs(tie_raw, {}, 0.1)
+    assert not clear_pred.is_ambiguous
+    assert tie_pred.is_ambiguous
 
     # Synthetic v6_lgbm session routing check
     fake_lgbm = SimpleNamespace(
@@ -145,3 +166,13 @@ def test_sim_engine_v6_snapshot_and_crn_outcomes() -> None:
     assert "pass_dividend_prob" in cf
     assert "snipe_ev_delta" in cf
     assert "snipe_pos_prob" in cf
+
+    # Final phase must produce distinct query vectors for pass / +step1 / +step2
+    engine.rt.phase = "最终拍卖"
+    engine.rt.offers = []
+    engine.rt.final_top = 2_000_000
+    snap_fin = engine.snapshot()
+    enc_fin = encode_snapshot_v6(snap_fin)
+    q_fin = enc_fin["query_vecs"][0]
+    assert not np.allclose(q_fin[0], q_fin[1])
+    assert not np.allclose(q_fin[1], q_fin[2])

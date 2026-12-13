@@ -356,6 +356,18 @@ class MatchState(BaseModel):
         quantiles_copy: Dict[str, float] = {
             str(k): float(v) for k, v in (s2_quantiles or {}).items()
         }
+        final_top = 0
+        final_bids_left = 5
+        if self.final_bid_state is not None:
+            final_bids_left = int(self.final_bid_state.remaining_bids)
+            top_candidates = [int(self.final_bid_state.my_bid or 0)]
+            top_candidates.extend(
+                int(r.bid or 0) for r in (self.final_bid_state.rankings or [])
+            )
+            top_candidates.extend(
+                int(v or 0) for v in (self.final_bid_state.rank_bid_values or [])
+            )
+            final_top = max(top_candidates) if top_candidates else 0
         board_summary: Dict[str, Any] = {
             "items_detected": len(self.board_items),
             "solid_items": len(solid),
@@ -385,6 +397,8 @@ class MatchState(BaseModel):
             board_grid=board_grid,
             opponent_posteriors=posteriors_copy,
             s2_quantiles=quantiles_copy,
+            final_top=final_top,
+            final_bids_left=final_bids_left,
             players_behavior=behavior,
             clue_offers=list(self.round_offers),
             recent_events=list(self.events[-max_events:]),
@@ -410,6 +424,8 @@ class JevStatePacket(BaseModel):
     board_grid: List[List[int]] = Field(default_factory=list)
     opponent_posteriors: Dict[int, Dict[str, float]] = Field(default_factory=dict)
     s2_quantiles: Dict[str, float] = Field(default_factory=dict)
+    final_top: int = 0
+    final_bids_left: int = 5
     players_behavior: List[PlayerBehaviorSummary] = Field(default_factory=list)
     clue_offers: List[ClueOffer] = Field(default_factory=list)
     recent_events: List[MatchEvent] = Field(default_factory=list)

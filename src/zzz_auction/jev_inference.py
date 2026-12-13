@@ -390,8 +390,13 @@ class JevInferenceEngine:
         score_margin = (
             ordered_scores[0] - ordered_scores[1] if len(ordered_scores) > 1 else 1.0
         )
-        card_ambiguous = any(
-            AMBIGUOUS_LOW <= prob <= AMBIGUOUS_HIGH for prob in card_positive
+        ordered_cards = sorted((float(p) for p in card_positive), reverse=True)
+        top_card = ordered_cards[0] if ordered_cards else 0.5
+        card_margin = (
+            ordered_cards[0] - ordered_cards[1] if len(ordered_cards) > 1 else 0.0
+        )
+        card_ambiguous = bool(
+            AMBIGUOUS_LOW <= top_card <= AMBIGUOUS_HIGH and card_margin < 0.08
         )
         is_ambiguous = bool(card_ambiguous or score_margin < AMBIGUITY_SCORE_MARGIN)
 
