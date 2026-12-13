@@ -771,6 +771,7 @@ def _align_target(
     minimum: int,
     steps: Sequence[int],
     predicted: float,
+    ceiling_rate: float = 1.25,
 ) -> int:
     """Snap the desired raise to a price the venue buttons can actually reach.
 
@@ -788,7 +789,7 @@ def _align_target(
     # Do not chase a bid far above the predictive distribution.  The ceiling
     # must still admit the table minimum, otherwise a low prediction would
     # produce a target below the legal minimum raise.
-    ceiling = max(int(minimum), int(predicted * 1.25))
+    ceiling = max(int(minimum), int(predicted * max(1.0, ceiling_rate)))
     want = max(current, min(rounded, ceiling))
 
     reachable, _ = _button_search(current, steps)
@@ -820,11 +821,277 @@ def _min_positive_step(steps: Sequence[int]) -> Optional[int]:
     return min(positives) if positives else None
 
 
+STYLE_AGGRESSIVE = "aggressive_bidder"
+STYLE_DIVIDEND = "dividend_camper"
+STYLE_SNIPER = "stealth_sniper"
+OPPONENT_STYLES: Tuple[str, ...] = (STYLE_AGGRESSIVE, STYLE_DIVIDEND, STYLE_SNIPER)
+
+_AGGRESSIVE_ARCHETYPES = frozenset({"快攻抢拍", "抢拍掀桌", "以拍养拍"})
+_CAMPER_ARCHETYPES = frozenset(
+    {
+        "高星情报",
+        "R4天眼",
+        "逐级排空",
+        "灰框轮廓",
+        "零本控本",
+        "品类排空",
+        "收藏专精",
+        "R4定型",
+    }
+)
+_SNIPER_ARCHETYPES = frozenset({"窃取跟牌", "R4天眼"})
+
+
+def _normalise_style_weights(weights: Mapping[str, float]) -> Dict[str, float]:
+    values = {
+        style: max(0.0, float(weights.get(style, 0.0))) for style in OPPONENT_STYLES
+    }
+    total = sum(values.values())
+    if total <= 0:
+        return {style: 1.0 / len(OPPONENT_STYLES) for style in OPPONENT_STYLES}
+    return {style: values[style] / total for style in OPPONENT_STYLES}
+
+
+def _style_prior(profile: object, round_num: int) -> Dict[str, float]:
+    """Static ``characters.json`` prior for one opponent's behavioral style."""
+    archetype = str(getattr(profile, "archetype", "") or "")
+    snipe_risk = str(getattr(profile, "snipe_risk", "low") or "low")
+    threat = str(getattr(profile, "threat_level", "medium") or "medium")
+    threat_by_round = getattr(profile, "threat_by_round", {}) or {}
+    round_threat = str(
+        threat_by_round.get(str(round_num), threat_by_round.get(round_num, threat))
+        or threat
+    )
+
+    weights = {STYLE_AGGRESSIVE: 0.30, STYLE_DIVIDEND: 0.44, STYLE_SNIPER: 0.26}
+    if archetype in _AGGRESSIVE_ARCHETYPES:
+        weights[STYLE_AGGRESSIVE] += 0.42
+        weights[STYLE_DIVIDEND] -= 0.14
+    if archetype in _CAMPER_ARCHETYPES:
+        weights[STYLE_DIVIDEND] += 0.16
+    if archetype in _SNIPER_ARCHETYPES:
+        weights[STYLE_SNIPER] += 0.18
+    if snipe_risk == "very_high":
+        weights[STYLE_SNIPER] += 0.30
+        weights[STYLE_AGGRESSIVE] += 0.10
+    elif snipe_risk == "high":
+        weights[STYLE_SNIPER] += 0.20
+    elif snipe_risk == "medium":
+        weights[STYLE_SNIPER] += 0.10
+    threat_bonus = THREAT_AGGRESSION.get(threat, 1.0) - 1.0
+    weights[STYLE_AGGRESSIVE] += max(0.0, threat_bonus) * 0.20
+    if round_threat in {"high", "very_high"}:
+        weights[STYLE_AGGRESSIVE] += 0.10
+        weights[STYLE_SNIPER] += 0.04
+    return _normalise_style_weights(weights)
+
+
+def _opponent_evidence(state: MatchState) -> Dict[int, Dict[str, float]]:
+    """Per-seat online evidence from ``behavior`` + ``events``."""
+    evidence: Dict[int, Dict[str, float]] = {}
+
+    def bucket(seat: int) -> Dict[str, float]:
+        return evidence.setdefault(
+            seat,
+            {
+                "bid_clue": 0.0,
+                "lock_clue": 0.0,
+                "snipe_rush": 0.0,
+                "final_bid": 0.0,
+                "pass": 0.0,
+                "buy_clue": 0.0,
+                "total": 0.0,
+                "spent_est": 0.0,
+                "clues_won": 0.0,
+                "sniped_rounds": 0.0,
+                "skill_signal": 0.0,
+            },
+        )
+
+    for behavior in state.behavior or []:
+        seat = int(behavior.seat or 0)
+        if seat <= 1:
+            continue
+        row = bucket(seat)
+        row["spent_est"] = max(row["spent_est"], float(behavior.spent_est or 0.0))
+        row["clues_won"] = max(row["clues_won"], float(behavior.clues_won or 0.0))
+        row["sniped_rounds"] = max(
+            row["sniped_rounds"], float(len(behavior.sniped_rounds or []))
+        )
+        skills = behavior.skill_counter or {}
+        if int(skills.get("snipe_bonus_clues", 0) or 0) > 0:
+            row["skill_signal"] += 0.4
+        if int(skills.get("auction_win_bonus_full_items", 0) or 0) > 0:
+            row["skill_signal"] += 0.25
+        if int(skills.get("clues_stolen", 0) or 0) > 0:
+            row["skill_signal"] += 0.2
+        if int(skills.get("free_clues_used", 0) or 0) > 0:
+            row["skill_signal"] -= 0.1
+
+    for event in state.events or []:
+        if bool(getattr(event, "is_self", False)):
+            continue
+        seat = int(getattr(event, "seat", 0) or 0)
+        if seat <= 1:
+            continue
+        row = bucket(seat)
+        key = str(getattr(event, "event_type", "pass") or "pass")
+        if key not in row:
+            key = "pass"
+        row[key] += 1.0
+        row["total"] += 1.0
+    return evidence
+
+
+def infer_dynamic_opponent_posteriors(
+    state: MatchState,
+) -> Dict[int, Dict[str, float]]:
+    """P2–P4 online behavioral-style posterior for every opponent seat.
+
+    Starts from each character's static ``opponent_modeling`` prior and applies
+    deterministic, normalized evidence from ``state.behavior`` (spent / clues /
+    sniped rounds / skill counters) and ``state.events`` (bid_clue, lock_clue,
+    snipe_rush, final_bid, pass).  Style keys are ``aggressive_bidder``,
+    ``dividend_camper`` and ``stealth_sniper`` and always sum to 1.
+    """
+    evidence = _opponent_evidence(state)
+    round_num = max(1, int(state.round_num or 1))
+    # P1 is mostly prior; P2/P3/P4 progressively trust the online evidence.
+    online_weight = min(1.0, max(0.0, (round_num - 1) / 3.0))
+    posteriors: Dict[int, Dict[str, float]] = {}
+    for player in state.players or []:
+        seat = int(player.seat or 0)
+        if seat <= 1:
+            continue
+        profile = None
+        if player.character_slug:
+            try:
+                profile = get_character(player.character_slug)
+            except Exception:
+                profile = None
+        weights = (
+            _style_prior(profile, round_num)
+            if profile is not None
+            else {
+                STYLE_AGGRESSIVE: 0.33,
+                STYLE_DIVIDEND: 0.34,
+                STYLE_SNIPER: 0.33,
+            }
+        )
+        row = evidence.get(seat)
+        if row and (row["total"] > 0 or row["spent_est"] > 0 or row["clues_won"] > 0):
+            total = max(1.0, row["total"])
+            bid_rate = (row["bid_clue"] + row["lock_clue"]) / total
+            pass_rate = row["pass"] / total
+            spend_pressure = min(1.0, row["spent_est"] / 2_000_000.0)
+            clue_pressure = min(1.0, row["clues_won"] / 4.0)
+            snipe_pressure = min(1.0, row["sniped_rounds"] / 2.0)
+            delta = {
+                STYLE_AGGRESSIVE: 0.0,
+                STYLE_DIVIDEND: 0.0,
+                STYLE_SNIPER: 0.0,
+            }
+            delta[STYLE_AGGRESSIVE] += (
+                0.55 * bid_rate
+                + 0.30 * spend_pressure
+                + 0.18 * clue_pressure
+                + 0.22 * min(1.0, row["snipe_rush"])
+                + 0.22 * min(1.0, row["final_bid"])
+                + 0.20 * max(0.0, row["skill_signal"])
+            )
+            delta[STYLE_DIVIDEND] += (
+                0.55 * pass_rate
+                + 0.25 * (1.0 - spend_pressure)
+                + 0.15 * (1.0 - clue_pressure)
+                + 0.10 * max(0.0, -row["skill_signal"])
+            )
+            delta[STYLE_SNIPER] += (
+                0.60 * snipe_pressure
+                + 0.30 * min(1.0, row["snipe_rush"])
+                + 0.20 * min(1.0, row["final_bid"])
+                + 0.10 * min(1.0, row["skill_signal"])
+            )
+            for style in OPPONENT_STYLES:
+                weights[style] += online_weight * delta[style]
+        posteriors[seat] = _normalise_style_weights(weights)
+    return posteriors
+
+
+def _dynamic_opponent_style(
+    state: MatchState,
+    posteriors: Optional[Mapping[int, Mapping[str, float]]] = None,
+) -> Dict[str, object]:
+    """Aggregate only opponents with real online evidence into bid pressure."""
+    posts = (
+        dict(posteriors)
+        if posteriors is not None
+        else infer_dynamic_opponent_posteriors(state)
+    )
+    evidence = _opponent_evidence(state)
+    active: List[Dict[str, float]] = []
+    for seat, post in posts.items():
+        row = evidence.get(int(seat))
+        if not row:
+            continue
+        if (
+            row["total"] > 0
+            or row["spent_est"] > 0
+            or row["clues_won"] > 0
+            or row["sniped_rounds"] > 0
+        ):
+            active.append(
+                {style: float(post.get(style, 0.0)) for style in OPPONENT_STYLES}
+            )
+    if not active:
+        return {
+            "aggressive_pressure": 0.0,
+            "camper_pressure": 0.0,
+            "sniper_pressure": 0.0,
+            "ceiling_rate": 1.25,
+            "continue_buffer_rate": 0.0,
+            "active_seats": 0,
+            "note": "",
+        }
+
+    def mean(style: str) -> float:
+        return sum(row[style] for row in active) / len(active)
+
+    aggressive = max(0.0, mean(STYLE_AGGRESSIVE) - 0.30)
+    camper = max(0.0, mean(STYLE_DIVIDEND) - 0.40)
+    sniper = max(0.0, mean(STYLE_SNIPER) - 0.26)
+    ceiling_rate = max(1.10, 1.25 - 0.08 * aggressive - 0.03 * camper - 0.05 * sniper)
+    buffer_rate = 0.04 * aggressive + 0.02 * sniper + 0.015 * camper
+    style_bits = []
+    if aggressive > 0.02:
+        style_bits.append(f"激进抬价 {aggressive:.2f}")
+    if camper > 0.02:
+        style_bits.append(f"苟分吃分红 {camper:.2f}")
+    if sniper > 0.02:
+        style_bits.append(f"隐身狙击 {sniper:.2f}")
+    note = ""
+    if style_bits:
+        note = (
+            f"动态对手画像（{len(active)} 席在线）："
+            + "、".join(style_bits)
+            + f"；追价上限系数调整为 ×{ceiling_rate:.2f}"
+        )
+    return {
+        "aggressive_pressure": aggressive,
+        "camper_pressure": camper,
+        "sniper_pressure": sniper,
+        "ceiling_rate": ceiling_rate,
+        "continue_buffer_rate": buffer_rate,
+        "active_seats": len(active),
+        "note": note,
+    }
+
+
 def plan_final_bid(
     prediction: PredictionResult,
     state: MatchState,
     economics: VenueEconomics,
     outline_risk: Optional[OutlineRiskSummary] = None,
+    opponent_posteriors: Optional[Mapping[int, Mapping[str, float]]] = None,
 ) -> FinalBidPlan:
     """Plan the next final-auction bid using incremental economics (铁律⑤)."""
     final = state.final_bid_state or FinalBidState()
@@ -889,6 +1156,11 @@ def plan_final_bid(
     if risk_score >= OUTLINE_RISK_MIN_SCORE and risk.notes:
         risk_note = "；轮廓不确定性：" + "；".join(risk.notes[:2])
 
+    opponent_style = _dynamic_opponent_style(state, opponent_posteriors)
+    dynamic_note = str(opponent_style.get("note", "") or "")
+    if dynamic_note and dynamic_note not in notes:
+        notes.append(dynamic_note)
+
     note_text = ("；" + "；".join(notes)) if notes else ""
 
     if leading:
@@ -918,7 +1190,8 @@ def plan_final_bid(
     # Chasing the lead above the predictive distribution destroys the 25%
     # dividend for nothing; use the wider of E[V]×1.25 and P90 so a high-variance
     # box is not abandoned just because its mean is low.
-    chase_ceiling = max(predicted * 1.25, float(prediction.p90 or 0.0))
+    ceiling_rate = float(opponent_style.get("ceiling_rate", 1.25) or 1.25)
+    chase_ceiling = max(predicted * ceiling_rate, float(prediction.p90 or 0.0))
     if min_to_lead > 0 and min_to_lead > chase_ceiling:
         leader_all_in = int(state.sunk_cost) + int(economics.entry_fee) + leader_bid
         div = expected_dividend(prediction, leader_all_in)
@@ -926,7 +1199,7 @@ def plan_final_bid(
         reason = (
             f"追到领先需 {min_to_lead:,}（领先价 {leader_bid:,} + 最小步长 {step_text}）"
             f"{rank_note}，已超过估值上限 {chase_ceiling:,.0f}"
-            f"（E[V]×1.25 与 P90 取大）；放弃加价可吃 25% 分红约 {div:,.0f}"
+            f"（E[V]×{ceiling_rate:.2f} 与 P90 取大）；放弃加价可吃 25% 分红约 {div:,.0f}"
             f"{risk_note}{note_text}"
         )
         return FinalBidPlan(
@@ -971,7 +1244,9 @@ def plan_final_bid(
                 (),
             )
     else:
-        target = _align_target(current, int(minimum), steps, predicted)
+        target = _align_target(
+            current, int(minimum), steps, predicted, ceiling_rate=ceiling_rate
+        )
     increment = max(0, target - current)
     all_in_cost = int(state.sunk_cost) + int(economics.entry_fee) + target
     div = expected_dividend(prediction, all_in_cost)
@@ -999,19 +1274,46 @@ def plan_final_bid(
     ):
         risk_buffer = predicted * OUTLINE_RISK_BUFFER_RATE * risk_score
         detail["outline_risk_buffer"] = risk_buffer
-        should_continue = detail["continue_ev"] > detail["abandon_ev"] + risk_buffer
+
+    # Dynamic opponent style only tightens the boundary near the chase edge:
+    # aggressive bidders make the same raise less likely to survive, while
+    # passive dividend campers should not be over-bid.
+    dynamic_buffer = 0.0
+    detail["dynamic_opponent_buffer"] = 0.0
+    if (
+        predicted > 0
+        and target >= predicted * OUTLINE_RISK_CHASE_THRESHOLD
+        and float(opponent_style.get("continue_buffer_rate", 0.0) or 0.0) > 0
+    ):
+        dynamic_buffer = predicted * float(opponent_style["continue_buffer_rate"])
+        detail["dynamic_opponent_buffer"] = dynamic_buffer
+
+    total_buffer = risk_buffer + dynamic_buffer
+    if total_buffer > 0:
+        should_continue = detail["continue_ev"] > detail["abandon_ev"] + total_buffer
     risk_buffer_note = (
         f"；轮廓风险缓冲 {risk_buffer:,.0f}（风险分 {risk_score:.2f}）"
         if risk_buffer > 0
         else ""
     )
+    dynamic_buffer_note = (
+        f"；动态对手缓冲 {dynamic_buffer:,.0f}" if dynamic_buffer > 0 else ""
+    )
 
     if not should_continue:
-        if risk_buffer > 0:
+        if total_buffer > 0:
+            buffer_bits = []
+            if risk_buffer > 0:
+                buffer_bits.append(
+                    f"轮廓风险缓冲 {risk_buffer:,.0f}（风险分 {risk_score:.2f}）"
+                )
+            if dynamic_buffer > 0:
+                buffer_bits.append(f"动态对手缓冲 {dynamic_buffer:,.0f}")
             reason = (
                 f"增量 E[V-出价]={detail['continue_ev']:,.0f} 低于放弃分红 "
-                f"E[dividend]={div:,.0f} 加轮廓风险缓冲 {risk_buffer:,.0f}"
-                f"（风险分 {risk_score:.2f}），继续加价会侵蚀净收益"
+                f"E[dividend]={div:,.0f} 加"
+                + " + ".join(buffer_bits)
+                + "，继续加价会侵蚀净收益"
             )
         else:
             reason = (
@@ -1046,7 +1348,7 @@ def plan_final_bid(
     reason = (
         f"增量 E[V-出价]={detail['continue_ev']:,.0f} 高于放弃分红 {div:,.0f}，"
         f"边际优势 {edge:+,.0f}；目标出价 {target:,}，剩余 {remaining} 次"
-        f"{risk_buffer_note}{risk_note}{note_text}"
+        f"{risk_buffer_note}{dynamic_buffer_note}{risk_note}{note_text}"
     )
     return FinalBidPlan(
         "raise",

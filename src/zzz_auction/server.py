@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import statistics
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, List, Optional
+from urllib.parse import urlsplit
 
 import cv2
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -55,7 +57,8 @@ class AppEngine:
         except Exception:
             self.characters = {}
         self._economics: dict = {}
-        self._compute_lock = threading.Lock()
+        # RLock：override / venue 等入口需要在持锁状态下再调用 recompute()
+        self._compute_lock = threading.RLock()
         self._snapshot_lock = threading.Lock()
         self.last_prediction: Optional[PredictionResult] = None
         self.last_predict_ms: float = 0.0
@@ -78,6 +81,10 @@ class AppEngine:
         self._state_snapshot: dict = self.tracker.state.model_dump()
         self._pred_snapshot: Optional[dict] = None
         self._advice_snapshot: dict = self._build_advice(self.tracker.state, None)
+        self._jev_snapshot: Optional[dict] = None
+        # 单调递增的状态版本号：HUD / 网页只在版本变化时重绘
+        self._state_version: int = 0
+        self._meta_cache: dict = self._build_static_meta()
         self._init_tracking_state()
         self.worker = ScreenCaptureWorker(
             on_frame=self._on_frame, monitor_index=1, interval_sec=1.0
@@ -110,6 +117,29 @@ class AppEngine:
         if venue not in self._economics:
             self._economics[venue] = load_venue_economics(venue)
         return self._economics[venue]
+
+    def _build_static_meta(self) -> dict:
+        """构建只读的静态元数据（场馆字段在响应时动态补齐）。"""
+        return {
+            "quality_labels": QUALITY_LABELS,
+            "category_names": CATEGORY_NAMES,
+            "sprites_loaded": len(self.parser.sprites),
+            "venues": [{"id": k, "name": v["name"]} for k, v in VENUE_PROFILES.items()],
+            "characters": [
+                {
+                    "slug": p.slug,
+                    "name": p.name,
+                    "short_name": p.short_name,
+                    "threat_level": p.threat_level,
+                    "archetype": p.archetype,
+                    "snipe_risk": p.snipe_risk,
+                    "threat_by_round": p.threat_by_round,
+                    "avatar_url": f"/api/character-avatar/{p.slug}",
+                    "trigger_rounds": p.trigger_rounds,
+                }
+                for p in sorted(self.characters.values(), key=lambda x: x.id)
+            ],
+        }
 
     def _build_advice(
         self,
@@ -337,6 +367,8 @@ class AppEngine:
                     "advice_summary": self._advice_summary(state, advice),
                 }
                 self._match_trajectory.append(snapshot)
+                if len(self._match_trajectory) > 200:
+                    del self._match_trajectory[:-200]
                 self._trajectory_signature = signature
         self._last_screen_type = state.screen_type
         self._last_round = state.round_num
@@ -445,10 +477,17 @@ class AppEngine:
                 self._write_settlement(state, pred, advice, fallback=False)
 
         with self._snapshot_lock:
+            jev_packet = None
+            try:
+                jev_packet = state.to_jev_packet().model_dump()
+            except Exception:
+                jev_packet = None
             self._state_snapshot = st_dict
             self._pred_snapshot = pr_dict
             self._advice_snapshot = advice
+            self._jev_snapshot = jev_packet
             self.last_prediction = pred
+            self._state_version = int(getattr(self, "_state_version", 0)) + 1
 
     def _sync_catalog_venue(self, state: MatchState) -> None:
         if state.venue in VENUE_PROFILES and state.venue != self.catalog.venue:
@@ -695,6 +734,169 @@ class AppEngine:
 engine = AppEngine()
 
 
+# ---------------------------------------------------------------------------
+# 安全层：仅本机接口 / 零摩擦 CSRF 校验 / 局域网 6 位配对码
+# ---------------------------------------------------------------------------
+
+PAIR_COOKIE_NAME = "zzz_pair_token"
+
+
+class LanPairing:
+    """局域网 6 位配对码管理器（完全本地，不发起任何网络请求）。"""
+
+    def __init__(self, required: bool = False, ttl_sec: float = 12 * 3600) -> None:
+        self._lock = threading.RLock()
+        self._required = bool(required)
+        self._code = self._new_code()
+        self._tokens: dict[str, float] = {}
+        self._ttl_sec = float(ttl_sec)
+
+    @staticmethod
+    def _new_code() -> str:
+        return f"{secrets.randbelow(1_000_000):06d}"
+
+    @property
+    def required(self) -> bool:
+        with self._lock:
+            return self._required
+
+    @property
+    def code(self) -> str:
+        with self._lock:
+            return self._code
+
+    @property
+    def ttl_sec(self) -> float:
+        with self._lock:
+            return self._ttl_sec
+
+    def set_required(self, required: bool) -> None:
+        with self._lock:
+            self._required = bool(required)
+
+    def rotate_code(self) -> str:
+        with self._lock:
+            self._code = self._new_code()
+            self._tokens.clear()
+            return self._code
+
+    def pair(self, code: str) -> Optional[str]:
+        candidate = str(code or "").strip()
+        with self._lock:
+            if not candidate or not secrets.compare_digest(candidate, self._code):
+                return None
+            token = secrets.token_urlsafe(24)
+            self._tokens[token] = time.time() + self._ttl_sec
+            return token
+
+    def verify(self, token: Optional[str]) -> bool:
+        if not token:
+            return False
+        with self._lock:
+            expiry = self._tokens.get(token)
+            if expiry is None:
+                return False
+            if expiry < time.time():
+                self._tokens.pop(token, None)
+                return False
+            return True
+
+    def revoke_all(self) -> None:
+        with self._lock:
+            self._tokens.clear()
+
+    def status(self) -> dict:
+        with self._lock:
+            now = time.time()
+            for token, expiry in list(self._tokens.items()):
+                if expiry < now:
+                    self._tokens.pop(token, None)
+            return {
+                "required": self._required,
+                "code": self._code,
+                "sessions": len(self._tokens),
+                "ttl_sec": self._ttl_sec,
+            }
+
+
+lan_pairing = LanPairing(
+    required=bool(load_config().get("lan_pairing_required", False))
+)
+
+
+def _client_host(request: Request) -> str:
+    client = getattr(request, "client", None)
+    return str(getattr(client, "host", "") or "")
+
+
+def _is_loopback(host: str) -> bool:
+    host = (host or "").strip().strip("[]").lower()
+    if host.startswith("::ffff:"):
+        host = host[len("::ffff:") :]
+    if not host:
+        return False
+    return (
+        host in {"localhost", "::1"} or host == "127.0.0.1" or host.startswith("127.")
+    )
+
+
+def _require_loopback(request: Optional[Request]) -> None:
+    """高风险接口仅允许本机访问。
+
+    ``request`` 为 None 表示进程内直接调用（GUI / 单元测试），视为可信，
+    与 uvicorn 注入的真实 Request 区分开。
+    """
+    if request is None:
+        return
+    if not _is_loopback(_client_host(request)):
+        raise HTTPException(status_code=403, detail="该接口仅允许本机（127.0.0.1）访问")
+
+
+def _csrf_violation(request: Request) -> Optional[str]:
+    """校验 Host / Origin / Sec-Fetch-Site，拦截浏览器跨站 POST。
+
+    本机非浏览器客户端（curl / gui_launcher / 测试）通常不带 Origin，
+    这里放行，避免给本地调用增加摩擦。
+    """
+    site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if site == "cross-site":
+        return "拒绝跨站请求"
+    origin = (request.headers.get("origin") or "").strip()
+    if not origin:
+        return None
+    if origin.lower() == "null":
+        return "拒绝来源不明的请求"
+    parsed = urlsplit(origin)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return "拒绝无效的 Origin"
+    host = (request.headers.get("host") or "").strip().lower()
+    if not host:
+        return "缺少 Host 请求头"
+    if parsed.netloc.strip().lower() != host:
+        return "Origin 与 Host 不一致"
+    return None
+
+
+@app.middleware("http")
+async def _security_middleware(request: Request, call_next):
+    if request.method.upper() == "POST":
+        violation = _csrf_violation(request)
+        if violation:
+            return JSONResponse({"detail": violation}, status_code=403)
+    path = request.url.path
+    if path.startswith("/api/") and path != "/api/lan/pair" and lan_pairing.required:
+        if not _is_loopback(_client_host(request)):
+            token = request.cookies.get(PAIR_COOKIE_NAME) or request.headers.get(
+                "x-pairing-token", ""
+            )
+            if not lan_pairing.verify(token):
+                return JSONResponse(
+                    {"detail": "局域网访问需要 6 位配对码", "pairing_required": True},
+                    status_code=401,
+                )
+    return await call_next(request)
+
+
 class StartCaptureReq(BaseModel):
     monitor_index: int = 1
     interval_sec: float = 0.9
@@ -719,20 +921,21 @@ def _can_override_players(state: MatchState) -> bool:
 def override_player(req: PlayerOverrideReq):
     if not 1 <= req.seat <= 4:
         raise HTTPException(status_code=400, detail="席位必须在 1~4 之间")
-    profile = engine.characters.get(req.character_slug)
-    if profile is None:
-        raise HTTPException(status_code=400, detail="未知角色")
-    if not _can_override_players(engine.tracker.state):
-        raise HTTPException(status_code=409, detail="第 2 回合起角色已锁定")
-    engine.tracker.set_manual_player(
-        req.seat,
-        slug=profile.slug,
-        name=profile.name,
-        threat_level=profile.threat_level,
-        archetype=profile.archetype,
-    )
-    engine._pred_signature = None
-    engine.recompute()
+    with engine._compute_lock:
+        profile = engine.characters.get(req.character_slug)
+        if profile is None:
+            raise HTTPException(status_code=400, detail="未知角色")
+        if not _can_override_players(engine.tracker.state):
+            raise HTTPException(status_code=409, detail="第 2 回合起角色已锁定")
+        engine.tracker.set_manual_player(
+            req.seat,
+            slug=profile.slug,
+            name=profile.name,
+            threat_level=profile.threat_level,
+            archetype=profile.archetype,
+        )
+        engine._pred_signature = None
+        engine.recompute()
     return get_state()
 
 
@@ -791,8 +994,69 @@ class HudConfigReq(BaseModel):
     opacity: Optional[int] = None
 
 
+class LanPairReq(BaseModel):
+    code: str = ""
+
+
+class LanPairingReq(BaseModel):
+    required: Optional[bool] = None
+    rotate: bool = False
+
+
+@app.post("/api/lan/pair")
+def lan_pair(req: LanPairReq):
+    """用 6 位配对码换取会话令牌（局域网非本机客户端专用入口）。"""
+    token = lan_pairing.pair(req.code)
+    if token is None:
+        LOG_BUFFER.append("LAN", "局域网配对失败：配对码不正确", level="WARN")
+        raise HTTPException(status_code=401, detail="配对码不正确")
+    LOG_BUFFER.append("LAN", "局域网配对成功，已发放会话令牌")
+    response = JSONResponse({"ok": True, "token": token})
+    response.set_cookie(
+        PAIR_COOKIE_NAME,
+        token,
+        max_age=int(lan_pairing.ttl_sec),
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+    return response
+
+
+@app.get("/api/lan/pairing")
+def lan_pairing_status(request: Request):
+    _require_loopback(request)
+    return lan_pairing.status()
+
+
+@app.post("/api/lan/pairing")
+def lan_pairing_update(req: LanPairingReq, request: Request):
+    _require_loopback(request)
+    if req.required is not None:
+        lan_pairing.set_required(req.required)
+        cfg = load_config()
+        cfg["lan_pairing_required"] = bool(req.required)
+        save_config(cfg)
+        LOG_BUFFER.append(
+            "LAN",
+            "局域网 6 位配对已开启" if req.required else "局域网 6 位配对已关闭",
+        )
+    if req.rotate:
+        lan_pairing.rotate_code()
+    return lan_pairing.status()
+
+
+@app.post("/api/lan/pairing/reset")
+def lan_pairing_reset(request: Request):
+    _require_loopback(request)
+    lan_pairing.rotate_code()
+    LOG_BUFFER.append("LAN", "已轮换局域网 6 位配对码")
+    return lan_pairing.status()
+
+
 @app.get("/api/hud/config")
-def get_hud_config():
+def get_hud_config(request: Request):
+    _require_loopback(request)
     from .overlay import get_active_controller, is_running
 
     cfg = load_config()
@@ -806,7 +1070,8 @@ def get_hud_config():
 
 
 @app.post("/api/hud/config")
-def update_hud_config(req: HudConfigReq):
+def update_hud_config(req: HudConfigReq, request: Request):
+    _require_loopback(request)
     from .overlay import get_active_controller
     from .winutil import format_hotkey, parse_hotkey
 
@@ -850,7 +1115,8 @@ def update_hud_config(req: HudConfigReq):
 
 
 @app.post("/api/hud/reset-position")
-def reset_hud_position():
+def reset_hud_position(request: Request):
+    _require_loopback(request)
     from .overlay import get_active_controller
 
     ctrl = get_active_controller()
@@ -861,8 +1127,9 @@ def reset_hud_position():
 
 
 @app.post("/api/hud/probe")
-def probe_hud_hotkey(req: HudConfigReq):
+def probe_hud_hotkey(req: HudConfigReq, request: Request):
     """保存前先探一下组合键有没有被别的程序占用。"""
+    _require_loopback(request)
     from .winutil import parse_hotkey, probe_hotkey
 
     result = {}
@@ -878,7 +1145,8 @@ def get_monitors():
 
 
 @app.post("/api/capture/start")
-def start_capture(req: StartCaptureReq):
+def start_capture(req: StartCaptureReq, request: Request = None):
+    _require_loopback(request)
     try:
         engine.worker.start(
             monitor_index=req.monitor_index, interval_sec=req.interval_sec
@@ -903,7 +1171,8 @@ def start_capture(req: StartCaptureReq):
 
 
 @app.post("/api/capture/stop")
-def stop_capture():
+def stop_capture(request: Request = None):
+    _require_loopback(request)
     was_running = engine.worker.running
     engine.worker.stop()
     LOG_BUFFER.append(
@@ -914,7 +1183,8 @@ def stop_capture():
 
 
 @app.post("/api/capture/once")
-def capture_once(req: StartCaptureReq):
+def capture_once(req: StartCaptureReq, request: Request = None):
+    _require_loopback(request)
     engine.worker.monitor_index = req.monitor_index
     frame = engine.worker.capture_once()
     if frame is None:
@@ -938,61 +1208,127 @@ def reset_match():
     return {"ok": True}
 
 
+CLUE_KINDS = ("highest_quality", "quality", "category", "cell_size", "total_items")
+_MAX_CLUE_COUNT = 9999
+_MAX_CLUE_CELLS = 9999
+_MAX_CLUE_VALUE = 1_000_000_000_000
+
+
+def _bounded_int_or_400(value: Optional[int], low: int, high: int, field: str):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise HTTPException(status_code=400, detail=f"{field}必须是整数")
+    if not low <= value <= high:
+        raise HTTPException(status_code=400, detail=f"{field}必须在 {low}~{high} 之间")
+    return value
+
+
+def _bounded_float_or_400(value: Optional[float], low: float, high: float, field: str):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise HTTPException(status_code=400, detail=f"{field}必须是数字")
+    number = float(value)
+    if not low <= number <= high:
+        raise HTTPException(
+            status_code=400, detail=f"{field}必须在 {low:g}~{high:g} 之间"
+        )
+    return number
+
+
+def _clue_key_or_400(raw: str) -> int:
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="线索编号必须是整数") from None
+
+
 @app.post("/api/clue")
 def add_manual_clue(req: ManualClueReq):
+    kind = (req.kind or "").strip().lower()
+    if kind not in CLUE_KINDS:
+        raise HTTPException(status_code=400, detail="无效线索类型")
+
+    # 先完成全部校验，再改状态：避免半途失败留下脏数据
+    count = _bounded_int_or_400(req.count, 0, _MAX_CLUE_COUNT, "数量")
+    total_cells = _bounded_int_or_400(req.total_cells, 0, _MAX_CLUE_CELLS, "总格数")
+    total_value = _bounded_int_or_400(req.total_value, 0, _MAX_CLUE_VALUE, "总价值")
+    avg_value = _bounded_float_or_400(req.avg_value, 0.0, _MAX_CLUE_VALUE, "平均价值")
+
+    key = (req.key or "").strip()
+    quality = None
+    category_id: Optional[int] = None
+    cell_size: Optional[int] = None
+    if kind == "category":
+        if not key:
+            raise HTTPException(status_code=400, detail="品类编号不能为空")
+        category_id = _clue_key_or_400(key)
+        if not 1 <= category_id <= len(CATEGORY_NAMES):
+            raise HTTPException(
+                status_code=400,
+                detail=f"品类编号必须在 1~{len(CATEGORY_NAMES)} 之间",
+            )
+    elif kind == "cell_size":
+        if not key:
+            raise HTTPException(status_code=400, detail="占格数不能为空")
+        cell_size = _clue_key_or_400(key)
+        if not 1 <= cell_size <= 12:
+            raise HTTPException(status_code=400, detail="占格数必须在 1~12 之间")
+    elif kind == "quality":
+        if not key:
+            raise HTTPException(status_code=400, detail="品质不能为空")
+        quality = LABEL_TO_QUALITY.get(key.upper())
+        if quality is None:
+            raise HTTPException(status_code=400, detail="无效品质")
+    elif kind == "highest_quality" and key:
+        quality = LABEL_TO_QUALITY.get(key.upper())
+        if quality is None:
+            raise HTTPException(status_code=400, detail="无效品质")
+    elif kind == "total_items" and count is None:
+        raise HTTPException(status_code=400, detail="总件数不能为空")
+
     with engine._compute_lock:
         clues = engine.tracker.state.clues
-        if req.kind == "total_items" and req.count is not None:
-            clues.total_items = req.count
-        elif req.kind == "highest_quality":
-            if req.key is None or req.key == "":
-                clues.highest_quality = None
-            else:
-                q = LABEL_TO_QUALITY.get(req.key.upper())
-                if q is None:
-                    raise HTTPException(status_code=400, detail="无效品质")
-                clues.highest_quality = q
-        elif req.kind == "quality" and req.key:
-            q = LABEL_TO_QUALITY.get(req.key.upper())
-            if q is None:
-                raise HTTPException(status_code=400, detail="无效品质")
-            st = clues.by_quality.setdefault(q, StatRow())
-            if req.count is not None:
-                st.count = req.count
-            if req.total_cells is not None:
-                st.total_cells = req.total_cells
-            if req.total_value is not None:
-                st.total_value = req.total_value
+        if kind == "total_items":
+            clues.total_items = count
+        elif kind == "highest_quality":
+            clues.highest_quality = quality
+        elif kind == "quality":
+            st = clues.by_quality.setdefault(quality, StatRow())
+            if count is not None:
+                st.count = count
+            if total_cells is not None:
+                st.total_cells = total_cells
+            if total_value is not None:
+                st.total_value = total_value
                 st.total_value_tolerance = 0
-            if req.avg_value is not None:
-                st.avg_value = req.avg_value
+            if avg_value is not None:
+                st.avg_value = avg_value
                 st.avg_value_tolerance = 1
-        elif req.kind == "category" and req.key:
-            cid = int(req.key)
-            st = clues.by_category.setdefault(cid, StatRow())
-            if req.count is not None:
-                st.count = req.count
-            if req.total_cells is not None:
-                st.total_cells = req.total_cells
-            if req.total_value is not None:
-                st.total_value = req.total_value
+        elif kind == "category":
+            st = clues.by_category.setdefault(category_id, StatRow())
+            if count is not None:
+                st.count = count
+            if total_cells is not None:
+                st.total_cells = total_cells
+            if total_value is not None:
+                st.total_value = total_value
                 st.total_value_tolerance = 0
-            if req.avg_value is not None:
-                st.avg_value = req.avg_value
+            if avg_value is not None:
+                st.avg_value = avg_value
                 st.avg_value_tolerance = 1
-        elif req.kind == "cell_size" and req.key:
-            sz = int(req.key)
-            st = clues.by_cell_size.setdefault(sz, StatRow())
-            if req.avg_value is not None:
-                st.avg_value = req.avg_value
+        elif kind == "cell_size":
+            st = clues.by_cell_size.setdefault(cell_size, StatRow())
+            if avg_value is not None:
+                st.avg_value = avg_value
                 st.avg_value_tolerance = 1
-            if req.count is not None:
-                st.count = req.count
-            # 占格数分组也带总格数/总价值，手动补充时一并落库
-            if req.total_cells is not None:
-                st.total_cells = req.total_cells
-            if req.total_value is not None:
-                st.total_value = req.total_value
+            if count is not None:
+                st.count = count
+            if total_cells is not None:
+                st.total_cells = total_cells
+            if total_value is not None:
+                st.total_value = total_value
                 st.total_value_tolerance = 0
         engine.tracker.state.in_auction = True
     engine.recompute()
@@ -1005,12 +1341,12 @@ def get_state():
         st_dict = engine._state_snapshot
         pr_dict = engine._pred_snapshot
         advice = engine._advice_snapshot
-    jev_packet = None
-    try:
-        jev_packet = engine.tracker.state.to_jev_packet().model_dump()
-    except Exception:
-        jev_packet = None
+        jev_packet = engine._jev_snapshot
+        state_version = engine._state_version
+    meta = dict(engine._meta_cache)
+    meta["venue"] = engine.catalog.venue
     return {
+        "state_version": state_version,
         "capture": {
             "running": engine.worker.running,
             "monitor_index": engine.worker.monitor_index,
@@ -1040,25 +1376,5 @@ def get_state():
                 and 0 < int(st_dict.get("round_num") or 0) <= 1
             )
         ),
-        "meta": {
-            "quality_labels": QUALITY_LABELS,
-            "category_names": CATEGORY_NAMES,
-            "sprites_loaded": len(engine.parser.sprites),
-            "venue": engine.catalog.venue,
-            "venues": [{"id": k, "name": v["name"]} for k, v in VENUE_PROFILES.items()],
-            "characters": [
-                {
-                    "slug": p.slug,
-                    "name": p.name,
-                    "short_name": p.short_name,
-                    "threat_level": p.threat_level,
-                    "archetype": p.archetype,
-                    "snipe_risk": p.snipe_risk,
-                    "threat_by_round": p.threat_by_round,
-                    "avatar_url": f"/api/character-avatar/{p.slug}",
-                    "trigger_rounds": p.trigger_rounds,
-                }
-                for p in sorted(engine.characters.values(), key=lambda x: x.id)
-            ],
-        },
+        "meta": meta,
     }

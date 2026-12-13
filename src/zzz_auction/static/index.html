@@ -414,9 +414,44 @@
       .players { gap: 4px; }
       .avatar-btn { width: 40px; height: 40px; }
     }
+    /* 局域网 6 位配对弹层（未配对访问 /api/* 返回 401 时出现） */
+    .pair-overlay {
+      position: fixed; inset: 0; z-index: 999;
+      display: none; align-items: center; justify-content: center;
+      background: rgba(6, 8, 11, 0.8); backdrop-filter: blur(3px);
+    }
+    .pair-overlay.show { display: flex; }
+    .pair-card {
+      width: min(92vw, 380px); padding: 22px 22px 18px;
+      background: var(--panel); border: 1px solid rgba(240, 180, 41, 0.38);
+      border-radius: 12px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+    }
+    .pair-card h2 { font-size: 16px; line-height: 1.3; margin-bottom: 6px; color: var(--text); }
+    .pair-card p { font-size: 12px; line-height: 1.6; color: var(--muted); margin-bottom: 14px; }
+    .pair-code {
+      width: 100%; padding: 12px 14px; text-align: center; outline: none;
+      background: var(--bg2); border: 1px solid var(--line); border-radius: 8px;
+      color: var(--accent); font: 800 26px/1 var(--mono); letter-spacing: 10px;
+    }
+    .pair-code:focus { border-color: var(--accent); }
+    .pair-err { min-height: 16px; margin-top: 8px; font-size: 11px; text-align: center; color: var(--red); }
+    .pair-actions { display: flex; gap: 8px; margin-top: 10px; }
+    .pair-actions .btn { flex: 1; }
   </style>
 </head>
 <body>
+  <div id="pairOverlay" class="pair-overlay" role="dialog" aria-modal="true" aria-labelledby="pairTitle">
+    <div class="pair-card">
+      <h2 id="pairTitle">局域网配对</h2>
+      <p>这台设备不在本机 (127.0.0.1)，需要输入控制台显示的 6 位配对码。配对成功后本机浏览器会记住这次会话。</p>
+      <input id="pairInput" class="pair-code" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000" />
+      <div id="pairErr" class="pair-err"></div>
+      <div class="pair-actions">
+        <button class="btn primary" id="pairSubmit">配对</button>
+        <button class="btn" id="pairCancel" hidden>稍后</button>
+      </div>
+    </div>
+  </div>
   <header>
     <div class="brand">
       <span class="mark">ZZZ</span>
@@ -610,6 +645,9 @@
     let lastState = null, lastPred = null, lastAdvice = null, lastCanOverride = false;
     let openSeat = null, selectedKey = null;
     let HUD_HOTKEYS = [];
+    let lastStateVersion = null;
+    let lastCapRunning = null;
+    let pairingPaused = false;
 
     const fmt = (n) => (n == null ? "--" : Math.round(n).toLocaleString("en-US"));
     const fmtW = (n) => {
@@ -1148,9 +1186,83 @@
       document.getElementById("histMax").textContent = fmtW(hist[hist.length - 1].high);
     }
 
+    // ---------------- 局域网 6 位配对 ----------------
+    function showPairOverlay(show, msg) {
+      document.getElementById("pairOverlay").classList.toggle("show", !!show);
+      document.getElementById("pairErr").textContent = msg || "";
+      if (show) {
+        setTimeout(() => {
+          const inp = document.getElementById("pairInput");
+          if (inp) inp.focus();
+        }, 60);
+      }
+    }
+
+    async function pairWithCode(rawCode) {
+      const code = String(rawCode || "").replace(/\D/g, "").slice(0, 6);
+      if (code.length !== 6) {
+        document.getElementById("pairErr").textContent = "请输入 6 位数字配对码";
+        return false;
+      }
+      try {
+        const res = await fetch("/api/lan/pair", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: code }),
+        });
+        if (!res.ok) {
+          const d = await res.json().catch(() => ({}));
+          document.getElementById("pairErr").textContent = d.detail || "配对码不正确";
+          return false;
+        }
+        pairingPaused = false;
+        lastStateVersion = null;
+        lastCapRunning = null;
+        showPairOverlay(false);
+        document.getElementById("pairInput").value = "";
+        return true;
+      } catch (e) {
+        document.getElementById("pairErr").textContent = "配对失败：" + e;
+        return false;
+      }
+    }
+
+    document.getElementById("pairSubmit").addEventListener("click", async () => {
+      await pairWithCode(document.getElementById("pairInput").value);
+    });
+    document.getElementById("pairInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") document.getElementById("pairSubmit").click();
+    });
+    document.getElementById("pairCancel").addEventListener("click", () => {
+      showPairOverlay(false);
+    });
+
+    async function initPairingFromUrl() {
+      const params = new URLSearchParams(window.location.search);
+      const code = params.get("pair");
+      if (!code) return;
+      params.delete("pair");
+      const qs = params.toString();
+      history.replaceState(
+        null, "", window.location.pathname + (qs ? "?" + qs : "")
+      );
+      const ok = await pairWithCode(code);
+      if (!ok) {
+        showPairOverlay(true, "配对码无效或已过期，请查看控制台最新配对码");
+      }
+    }
+
     async function pollState() {
       try {
         const res = await fetch("/api/state?t=" + Date.now(), { cache: "no-store" });
+        if (res.status === 401) {
+          const d = await res.json().catch(() => ({}));
+          if (d && d.pairing_required) {
+            pairingPaused = true;
+            showPairOverlay(true, "请输入控制台显示的 6 位配对码");
+            return;
+          }
+        }
         const data = await res.json();
         const cap = data.capture || {};
         const st = data.state || {};
@@ -1172,6 +1284,12 @@
         statusLabel.textContent =
           (isRunning ? `实时监控 · 显示器 ${cap.monitor_index} · ${nowStr}` : `待机 · ${nowStr}`) +
           (cap.last_error ? ` · 错误: ${cap.last_error}` : "");
+
+        const version = data.state_version;
+        const boardChanged =
+          version !== lastStateVersion || isRunning !== lastCapRunning;
+        lastStateVersion = version;
+        lastCapRunning = isRunning;
 
         let phaseText = st.in_auction
           ? `R${st.round_num || "?"} · ${st.phase || st.screen_type || ""}`
@@ -1218,6 +1336,21 @@
           document.getElementById("notesBox").innerHTML = "";
           document.getElementById("simTag").textContent = "MONTE CARLO";
           renderHistogram([]);
+        }
+
+        if (!boardChanged) {
+          // state_version 未变化：只更新轻量遥测文本，避免整块 DOM 重排。
+          const tk0 = (id, value) => {
+            const el = document.getElementById(id);
+            if (el) el.textContent = value;
+          };
+          tk0("tkFrames", String(cap.frame_count || 0));
+          tk0("tkIdentify", `${cap.last_update_ms || 0}ms`);
+          tk0("tkPredict", `${cap.last_predict_ms || 0}ms`);
+          tk0("tkCapture", `${cap.last_capture_ms || 0}ms`);
+          tk0("metaFrames", `已捕获: ${cap.frame_count || 0} 帧`);
+          tk0("metaLatency", `识别: ${cap.last_update_ms || 0}ms · 预测: ${cap.last_predict_ms || 0}ms`);
+          return;
         }
 
         const tk = (id, value) => { const el = document.getElementById(id); if (el) el.textContent = value; };
@@ -1370,8 +1503,10 @@
     });
 
     async function pollLoop() {
-      await pollState();
-      setTimeout(pollLoop, 800);
+      if (!pairingPaused) {
+        await pollState();
+      }
+      setTimeout(pollLoop, pairingPaused ? 2500 : 800);
     }
 
     if (window.matchMedia("(max-width: 1023px)").matches) {
@@ -1381,10 +1516,13 @@
       }
     }
 
-    loadMonitors();
-    onKindChange();
-    loadHudConfig();
-    pollLoop();
+    (async () => {
+      await initPairingFromUrl();
+      loadMonitors();
+      onKindChange();
+      loadHudConfig();
+      pollLoop();
+    })();
   </script>
 </body>
 </html>

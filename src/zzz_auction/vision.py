@@ -1467,8 +1467,27 @@ class BoardVisionParser(BoardGridMixin):
         ):
             return 1
         if saturated.mean() > 0.05:
-            hue = float(np.median(patch[:, :, 0][saturated]))
+            hue_map = patch[:, :, 0]
+            hue = float(np.median(hue_map[saturated]))
             if hue <= 14 or hue >= 165:
+                # 6★ uses a red *border* around a non-red centre; 5★ is a
+                # solid red badge.  Detect the ring without retraining YOLO.
+                red = saturated & ((hue_map <= 14) | (hue_map >= 165))
+                height, width = red.shape
+                if height >= 8 and width >= 8:
+                    ring = np.concatenate(
+                        [
+                            red[:2, :].ravel(),
+                            red[-2:, :].ravel(),
+                            red[:, :2].ravel(),
+                            red[:, -2:].ravel(),
+                        ]
+                    )
+                    inner = red[3:-3, 4:-4]
+                    ring_frac = float(ring.mean()) if ring.size else 0.0
+                    inner_frac = float(inner.mean()) if inner.size else 0.0
+                    if ring_frac >= 0.45 and inner_frac <= ring_frac * 0.55:
+                        return 6
                 return 5
             if 15 <= hue <= 36:
                 return 4

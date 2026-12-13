@@ -319,6 +319,7 @@ class HudController:
         self._width = int(self.cfg.get("width", BASE_WIDTH))
         self._dpi_scale = 1.0
         self._last_payload: Dict[str, Any] = {}
+        self._last_signature: Optional[object] = None
         self._dirty = True
         self._state_lock = threading.Lock()
         self.last_error: Optional[str] = None
@@ -488,16 +489,36 @@ class HudController:
                 winutil.set_capture_excluded(self.hwnd, self.capture_excluded)
                 self._request_redraw()
 
-    def update_payload(self, payload: Dict[str, Any]) -> None:
+    @staticmethod
+    def _payload_signature(payload: Dict[str, Any]) -> object:
+        """轻量签名：优先用后端单调递增的 state_version，避免重复渲染。"""
+        version = payload.get("state_version")
+        capture = payload.get("capture")
+        cap_sig = (
+            tuple(sorted(capture.items())) if isinstance(capture, dict) else capture
+        )
+        if isinstance(version, int):
+            return ("v", version, cap_sig)
+        return ("raw", repr(payload))
+
+    def update_payload(self, payload: Dict[str, Any]) -> bool:
+        """更新 HUD 数据；仅当内容真的变化时返回 True 并要求重绘。"""
+        signature = self._payload_signature(payload)
         with self._state_lock:
+            if signature == self._last_signature:
+                return False
+            self._last_signature = signature
             self._last_payload = payload
             self._dirty = True
+        return True
 
     def redraw_now(self, strict: bool = False) -> None:
         """重绘 HUD。strict=True 时把 Win32/渲染错误抛给调用方（启动期）。"""
         if not _IS_WIN or not self.hwnd:
             return
         with self._state_lock:
+            if not self._dirty and not strict:
+                return
             payload = self._last_payload
             self._dirty = False
         try:
@@ -682,8 +703,8 @@ def run_overlay(
                 else:
                     data = _fetch_http_state(url)
                 if isinstance(data, dict):
-                    controller.update_payload(data)
-                    _user32.PostMessageW(hwnd, WM_APP_REDRAW, 0, 0)
+                    if controller.update_payload(data):
+                        _user32.PostMessageW(hwnd, WM_APP_REDRAW, 0, 0)
                     st = data.get("state") or {}
                     is_final = (
                         st.get("phase") in ("最终拍卖", "出价阶段")
