@@ -247,51 +247,58 @@ def extract_board_topology_features(grid: np.ndarray) -> np.ndarray:
         g = _normalize_board_grid(g).astype(np.int32)
 
     unrevealed = g == 0
-    feats[0] = float(np.sum(~unrevealed)) / 120.0
-    feats[1] = float(np.sum(unrevealed)) / 120.0
-    feats[2] = float(np.sum(g == 1)) / 120.0
-    feats[3] = float(np.sum(g == 2)) / 120.0
-    feats[4] = float(np.sum((g == 6) | (g == 7) | (g == 11) | (g == 12))) / 120.0
-    feats[5] = float(np.sum(g >= 8)) / 120.0
+    unrev_cnt = int(np.count_nonzero(unrevealed))
+    rev_cnt = 120 - unrev_cnt
+    feats[0] = float(rev_cnt) / 120.0
+    feats[1] = float(unrev_cnt) / 120.0
+    feats[2] = float(np.count_nonzero(g == 1)) / 120.0
+    feats[3] = float(np.count_nonzero(g == 2)) / 120.0
+    feats[4] = float(np.count_nonzero((g == 6) | (g == 7) | (g == 11) | (g == 12))) / 120.0
+    feats[5] = float(np.count_nonzero(g >= 8)) / 120.0
 
-    # Sliding-window unrevealed big-hole counts (2x2, 3x3, 4x4)
-    u = unrevealed.astype(np.int32)
+    # 2D integral image for sliding-window unrevealed big-hole counts (2x2, 3x3, 4x4)
+    ii = np.zeros((11, 13), dtype=np.int32)
+    ii[1:, 1:] = unrevealed.astype(np.int32).cumsum(axis=0).cumsum(axis=1)
     for idx, k in ((6, 2), (7, 3), (8, 4)):
-        wins = 0
+        box = ii[k:, k:] - ii[:-k, k:] - ii[k:, :-k] + ii[:-k, :-k]
         total_w = (10 - k + 1) * (12 - k + 1)
-        for r in range(10 - k + 1):
-            for c in range(12 - k + 1):
-                if int(np.sum(u[r : r + k, c : c + k])) == k * k:
-                    wins += 1
-        feats[idx] = float(wins) / max(1, total_w)
+        feats[idx] = float(np.count_nonzero(box == k * k)) / max(1, total_w)
 
-    # Largest unrevealed 4-connected component
-    visited = np.zeros((10, 12), dtype=bool)
+    # Largest unrevealed 4-connected component (pure Python lists avoid NumPy scalar overhead)
+    unrev_py = unrevealed.tolist()
+    visited = [[False] * 12 for _ in range(10)]
     max_cc = 0
     for r in range(10):
+        row_u = unrev_py[r]
+        row_v = visited[r]
         for c in range(12):
-            if not unrevealed[r, c] or visited[r, c]:
+            if not row_u[c] or row_v[c]:
                 continue
             dq = deque([(r, c)])
-            visited[r, c] = True
+            row_v[c] = True
             cnt = 0
             while dq:
                 cr, cc = dq.popleft()
                 cnt += 1
-                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                    nr, nc = cr + dr, cc + dc
-                    if 0 <= nr < 10 and 0 <= nc < 12:
-                        if unrevealed[nr, nc] and not visited[nr, nc]:
-                            visited[nr, nc] = True
-                            dq.append((nr, nc))
+                if cr > 0 and unrev_py[cr - 1][cc] and not visited[cr - 1][cc]:
+                    visited[cr - 1][cc] = True
+                    dq.append((cr - 1, cc))
+                if cr < 9 and unrev_py[cr + 1][cc] and not visited[cr + 1][cc]:
+                    visited[cr + 1][cc] = True
+                    dq.append((cr + 1, cc))
+                if cc > 0 and unrev_py[cr][cc - 1] and not visited[cr][cc - 1]:
+                    visited[cr][cc - 1] = True
+                    dq.append((cr, cc - 1))
+                if cc < 11 and unrev_py[cr][cc + 1] and not visited[cr][cc + 1]:
+                    visited[cr][cc + 1] = True
+                    dq.append((cr, cc + 1))
             if cnt > max_cc:
                 max_cc = cnt
     feats[9] = float(max_cc) / 120.0
 
-    center_mask = np.zeros((10, 12), dtype=bool)
-    center_mask[2:8, 2:10] = True
-    feats[10] = float(np.sum((~unrevealed) & center_mask)) / 48.0
-    feats[11] = float(np.sum((~unrevealed) & (~center_mask))) / 72.0
+    center_rev = int(np.count_nonzero(~unrevealed[2:8, 2:10]))
+    feats[10] = float(center_rev) / 48.0
+    feats[11] = float(rev_cnt - center_rev) / 72.0
     return feats
 
 

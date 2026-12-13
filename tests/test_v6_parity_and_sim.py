@@ -176,3 +176,167 @@ def test_sim_engine_v6_snapshot_and_crn_outcomes() -> None:
     q_fin = enc_fin["query_vecs"][0]
     assert not np.allclose(q_fin[0], q_fin[1])
     assert not np.allclose(q_fin[1], q_fin[2])
+
+
+def test_advisor_and_hud_surface_s1_signals() -> None:
+    from unittest.mock import patch
+
+    from zzz_auction.advisor import advise_clue_auction, advise_final_bid
+    from zzz_auction.hud_renderer import _build_action
+    from zzz_auction.models import ClueOffer, FinalBidState
+
+    state = _sample_state()
+    state.round_num = 5
+    state.phase = "最终拍卖"
+    state.clues.ref_min = 4_000_000
+    state.clues.ref_max = 6_000_000
+    state.final_bid_state = FinalBidState(my_bid=None, remaining_bids=5, is_leading=False)
+    pred = PredictionResult(
+        expected_total=5_000_000,
+        median_total=5_000_000,
+        p10=4_000_000,
+        p25=4_500_000,
+        p75=5_500_000,
+        p90=6_000_000,
+        known_expected=1_200_000,
+        known_min=1_000_000,
+        known_max=1_500_000,
+        unknown_expected=3_800_000,
+        estimated_total_cells=104.0,
+        revealed_cells=11,
+        unknown_cells=93.0,
+        recommended_bid_safe=4_000_000,
+        recommended_bid_fair=4_800_000,
+        simulations=200,
+        effective_sample_size=180.0,
+    )
+
+    s1_pass_warn = SimpleNamespace(
+        confidence=0.95,
+        card_positive_prob=(0.62, 0.25, 0.10),
+        card_opponent_snipe_prob=(0.65, 0.20, 0.15),
+        card_expected_positive_net=(0.0, 0.0, 0.0),
+        is_ambiguous=False,
+        score_expected=5_000_000.0,
+        to_dict=lambda: {"confidence": 0.95},
+    )
+    with patch("zzz_auction.jev_inference.predict_snapshot", return_value=s1_pass_warn):
+        adv_raise = advise_final_bid(state, pred)
+        assert adv_raise["action"] == "raise"
+        assert adv_raise["system1_signal"] is not None
+        assert adv_raise["system1_signal"]["warning"] is True
+        assert "[S1博弈预警]" in adv_raise["reason"]
+
+        tone, _, _, tail = _build_action({"in_auction": True, "phase": "最终拍卖"}, {"final_bid": adv_raise})
+        assert tone == "warn"
+        assert "S1预警" in tail
+
+        # Confirmation when S2 holds/abandons and S1 agrees on pass
+        state.final_bid_state = FinalBidState(my_bid=1_000_000, remaining_bids=5, is_leading=True)
+        adv_hold = advise_final_bid(state, pred)
+        assert adv_hold["action"] == "hold"
+        assert adv_hold["system1_signal"]["warning"] is False
+        assert "[S1博弈确认]" in adv_hold["reason"]
+
+        # Clue auction snipe warning
+        state.round_num = 2
+        state.phase = "线索拍卖"
+        offer = ClueOffer(
+            card_index=1,
+            offer_type="auction",
+            quality=5,
+            price=6000,
+            current_bid=6000,
+            reveal_count=2,
+            target_scope="highest_quality",
+            reveal_dims=["quality", "outline"],
+        )
+        state.round_offers = [offer]
+        adv_auc = advise_clue_auction(state, pred, offer=offer)
+        assert adv_auc["system1_snipe_prob"] == 0.65
+        assert "[S1截胡预警]" in adv_auc["reason"]
+
+
+def test_topology_vectorized_exact_parity() -> None:
+    from collections import deque
+
+    from zzz_auction.jev_features import extract_board_topology_features
+
+    def _ref_topo(g: np.ndarray) -> np.ndarray:
+        feats = np.zeros(12, dtype=np.float32)
+        unrev = g == 0
+        feats[0] = float(np.sum(~unrev)) / 120.0
+        feats[1] = float(np.sum(unrev)) / 120.0
+        feats[2] = float(np.sum(g == 1)) / 120.0
+        feats[3] = float(np.sum(g == 2)) / 120.0
+        feats[4] = float(np.sum((g == 6) | (g == 7) | (g == 11) | (g == 12))) / 120.0
+        feats[5] = float(np.sum(g >= 8)) / 120.0
+        u = unrev.astype(np.int32)
+        for idx, k in ((6, 2), (7, 3), (8, 4)):
+            wins = sum(
+                1
+                for r in range(10 - k + 1)
+                for c in range(12 - k + 1)
+                if int(np.sum(u[r : r + k, c : c + k])) == k * k
+            )
+            feats[idx] = float(wins) / ((10 - k + 1) * (12 - k + 1))
+        vis = np.zeros((10, 12), dtype=bool)
+        max_cc = 0
+        for r in range(10):
+            for c in range(12):
+                if not unrev[r, c] or vis[r, c]:
+                    continue
+                dq = deque([(r, c)])
+                vis[r, c] = True
+                cnt = 0
+                while dq:
+                    cr, cc = dq.popleft()
+                    cnt += 1
+                    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                        nr, nc = cr + dr, cc + dc
+                        if 0 <= nr < 10 and 0 <= nc < 12 and unrev[nr, nc] and not vis[nr, nc]:
+                            vis[nr, nc] = True
+                            dq.append((nr, nc))
+                max_cc = max(max_cc, cnt)
+        feats[9] = float(max_cc) / 120.0
+        cm = np.zeros((10, 12), dtype=bool)
+        cm[2:8, 2:10] = True
+        feats[10] = float(np.sum((~unrev) & cm)) / 48.0
+        feats[11] = float(np.sum((~unrev) & (~cm))) / 72.0
+        return feats
+
+    rng = np.random.default_rng(7)
+    for _ in range(20):
+        grid = rng.integers(0, 13, size=(10, 12), dtype=np.int32)
+        assert np.allclose(extract_board_topology_features(grid), _ref_topo(grid), atol=1e-6)
+
+
+def test_tracker_skips_parse_board_when_board_roi_unchanged() -> None:
+    from unittest.mock import MagicMock
+
+    from zzz_auction.vision import MatchStateTracker
+
+    parser = MagicMock()
+    parser._f720.side_effect = lambda f: f
+    tracker = MatchStateTracker(parser)
+    tracker._frame_changed = MagicMock(return_value=True)
+    parser.detect_screen_and_header.return_value = ("board", 2, "线索购买", 1_000_000, 2_000_000)
+    parser.is_board_complete.return_value = True
+    parser.parse_countdown.return_value = 10.0
+    parser.parse_final_bid_state.return_value = None
+    parser.parse_sunk_cost.return_value = 0
+    parser.parse_board.return_value = [BoardItem(r0=0, c0=0, r1=1, c1=1, has_outline=True, quality=4)]
+
+    f1 = np.zeros((720, 1280, 3), dtype=np.uint8)
+    f2 = f1.copy()
+    f2[120:400, 820:1150] = 220  # right-side panel changed, board ROI unchanged
+
+    tracker.update(f1)
+    assert parser.parse_board.call_count == 1
+    tracker.update(f2)
+    assert parser.parse_board.call_count == 1
+
+    f3 = f2.copy()
+    f3[200:300, 250:350] = 180  # inside board ROI changed
+    tracker.update(f3)
+    assert parser.parse_board.call_count == 2

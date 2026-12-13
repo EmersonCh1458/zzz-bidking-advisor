@@ -36,7 +36,6 @@ from .policy import (
     VenueEconomics,
     _leader_bid,
     _my_rank,
-    blend_system1_valuation,
     clue_lock_opportunity_cost,
     clue_max_wtp,
     clue_pool_information_factor,
@@ -596,6 +595,41 @@ def _system1_context(
         return {}, None, SystemRoute("S2", "Jev 推理异常，回退 System 2")
 
 
+def _final_bid_s1_signal(
+    plan_action: str,
+    route: SystemRoute,
+    jev_result: Any,
+) -> Optional[Dict[str, Any]]:
+    if not route.uses_system1 or jev_result is None:
+        return None
+    raw_probs = getattr(jev_result, "card_positive_prob", ())
+    if len(raw_probs) < 3:
+        return None
+    probs = [round(float(p), 4) for p in raw_probs[:3]]
+    best_idx = max(range(3), key=lambda i: probs[i])
+    ordered = sorted(probs, reverse=True)
+    margin = ordered[0] - ordered[1]
+    action_name = ("pass", "raise_1", "raise_2")[best_idx]
+    warning = bool(plan_action == "raise" and best_idx == 0 and margin >= 0.12)
+    note = ""
+    if warning:
+        note = (
+            f"[S1博弈预警] 追高溢价风险高(吃分红 {probs[0]:.0%} vs 加价 "
+            f"{max(probs[1], probs[2]):.0%})，建议谨慎止损"
+        )
+    elif margin >= 0.12 and plan_action in ("hold", "abandon") and best_idx == 0:
+        note = f"[S1博弈确认] 建议保持/吃分红({probs[0]:.0%})"
+    elif margin >= 0.12 and plan_action == "raise" and best_idx in (1, 2):
+        note = f"[S1博弈确认] 支持加{best_idx}档({probs[best_idx]:.0%})"
+    return {
+        "action": action_name,
+        "probs": probs,
+        "margin": round(margin, 4),
+        "warning": warning,
+        "note": note,
+    }
+
+
 def _route_fields(route: SystemRoute, jev_result: object = None) -> Dict[str, Any]:
     fields: Dict[str, Any] = route.as_dict()
     fields["system1"] = (
@@ -832,6 +866,17 @@ def advise_clue_auction(
             reason += "；" + "；".join(outline_notes)
         if structured_notes:
             reason += "；" + "；".join(structured_notes)
+    s1_snipe_prob: Optional[float] = None
+    if (
+        route.uses_system1
+        and jev_result is not None
+        and getattr(jev_result, "card_opponent_snipe_prob", None)
+    ):
+        snipe_probs = tuple(jev_result.card_opponent_snipe_prob)
+        idx = max(0, min(len(snipe_probs) - 1, int(target.card_index or 1) - 1))
+        s1_snipe_prob = round(float(snipe_probs[idx]), 4)
+        if s1_snipe_prob >= 0.55:
+            reason += f"；[S1截胡预警] 对手强抢风险 {s1_snipe_prob:.0%}"
     return {
         "action": action,
         "card_index": target.card_index,
@@ -854,6 +899,7 @@ def advise_clue_auction(
         "suppressed": bool(suppressed),
         "reason": reason,
         "locked": target.locked,
+        "system1_snipe_prob": s1_snipe_prob,
         **_route_fields(route, jev_result),
     }
 
@@ -873,6 +919,10 @@ def advise_final_bid(
     risk = outline_risk or summarize_outline_risk(state, prediction)
     plan = plan_final_bid(prediction, state, econ, outline_risk=risk)
     panel = state.final_bid_state or FinalBidState()
+    s1_signal = _final_bid_s1_signal(plan.action, route, jev_result)
+    reason = plan.reason + (
+        f"；{s1_signal['note']}" if s1_signal and s1_signal["note"] else ""
+    )
     return {
         "action": plan.action,
         "instruction": plan.instruction,
@@ -884,7 +934,7 @@ def advise_final_bid(
         "expected_dividend": round(plan.expected_dividend, 1),
         "incremental_value": round(plan.incremental_value, 1),
         "all_in_cost": plan.all_in_cost,
-        "reason": plan.reason,
+        "reason": reason,
         "press_path": list(plan.press_path),
         "sunk_cost": state.sunk_cost,
         "leader_bid": _leader_bid(panel),
@@ -892,6 +942,7 @@ def advise_final_bid(
         "is_leading": bool(panel.is_leading),
         "must_raise": panel.must_raise,
         "outline_risk": _outline_risk_payload(risk),
+        "system1_signal": s1_signal,
         **_route_fields(route, jev_result),
     }
 

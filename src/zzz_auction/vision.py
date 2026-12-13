@@ -1921,6 +1921,7 @@ class MatchStateTracker:
         self._last_thumb: Optional[np.ndarray] = None
         self._last_right_thumb: Optional[np.ndarray] = None
         self._last_status_thumb: Optional[np.ndarray] = None
+        self._last_board_thumb: Optional[np.ndarray] = None
         self.last_changed: bool = True
         self._pending_players: Optional[List[PlayerSlot]] = None
         self._roster_slugs: Tuple[str, ...] = ()
@@ -1935,9 +1936,11 @@ class MatchStateTracker:
         self._last_thumb = None
         self._last_right_thumb = None
         self._last_status_thumb = None
+        self._last_board_thumb = None
         self.last_changed = True
         self._pending_players = None
         self._roster_slugs = ()
+        self._last_board_thumb = None
         self._venue_confirmed = False
         self.last_final_parse_ms = 0.0
         self._idle_since = None
@@ -1949,6 +1952,7 @@ class MatchStateTracker:
         if not keep_pending:
             self._pending_players = None
         self._roster_slugs = ()
+        self._last_board_thumb = None
 
     def set_manual_player(
         self, seat: int, *, slug: str, name: str, threat_level: str, archetype: str
@@ -2048,6 +2052,27 @@ class MatchStateTracker:
                 player.character_slug for player in merged if player.character_slug
             )
         )
+
+    def _board_roi_changed(self, frame_bgr: np.ndarray) -> bool:
+        if frame_bgr.shape[0] == REF_H and frame_bgr.shape[1] == REF_W:
+            f720 = frame_bgr
+        else:
+            f720 = self.parser._f720(frame_bgr)
+        board_roi = f720[95:610, 155:765]
+        if board_roi.size == 0:
+            return True
+        gray = cv2.cvtColor(board_roi, cv2.COLOR_BGR2GRAY)
+        thumb = cv2.resize(gray, (96, 80), interpolation=cv2.INTER_AREA).astype(
+            np.float32
+        )
+        if self._last_board_thumb is None:
+            self._last_board_thumb = thumb
+            return True
+        diff = cv2.absdiff(thumb, self._last_board_thumb)
+        if float(np.mean(diff)) >= 1.8 or float(np.percentile(diff, 95)) >= 8.0:
+            self._last_board_thumb = thumb
+            return True
+        return False
 
     def _frame_changed(self, frame_bgr: np.ndarray) -> bool:
         if frame_bgr.shape[0] == REF_H and frame_bgr.shape[1] == REF_W:
@@ -2321,6 +2346,7 @@ class MatchStateTracker:
             if entering:
                 self.state.players = []
                 self._roster_slugs = ()
+                self._last_board_thumb = None
                 self._pending_players = None
                 invalidate = getattr(self.parser, "invalidate_hud_cache", None)
                 if callable(invalidate):
@@ -2356,6 +2382,7 @@ class MatchStateTracker:
             self.state.round_offers = []
             self.state.final_bid_state = None
             self._last_revealed_count = 0
+            self._last_board_thumb = None
         if phase and phase not in ("最终拍卖", "出价阶段") and round_num < 5:
             self.state.final_bid_state = None
         try:
@@ -2391,18 +2418,20 @@ class MatchStateTracker:
             except Exception:
                 pass
         if screen_type == "board" and self.parser.is_board_complete(frame_bgr):
-            board_items = self.parser.parse_board(frame_bgr)
-            if len(board_items) >= max(0, self._last_revealed_count - 2):
-                self.state.parse_confidence = "high"
-                self.state.parse_warnings = []
-                self.state.dropped_blobs = 0
-                self.state.dropped_blob_details = []
-                self.state.suspect_items = 0
-                self.state.board_items = board_items
-                self._last_revealed_count = len(board_items)
-                apply_parse_gate(
-                    self.state, evaluate_parse_gate_impl(board_items, self.state.clues)
-                )
+            board_changed = self._board_roi_changed(frame_bgr)
+            if (not self.state.board_items) or board_changed:
+                board_items = self.parser.parse_board(frame_bgr)
+                if len(board_items) >= max(0, self._last_revealed_count - 2):
+                    self.state.parse_confidence = "high"
+                    self.state.parse_warnings = []
+                    self.state.dropped_blobs = 0
+                    self.state.dropped_blob_details = []
+                    self.state.suspect_items = 0
+                    self.state.board_items = board_items
+                    self._last_revealed_count = len(board_items)
+                    apply_parse_gate(
+                        self.state, evaluate_parse_gate_impl(board_items, self.state.clues)
+                    )
             try:
                 sunk = self.parser.parse_sunk_cost(frame_bgr)
                 if sunk > 0:
