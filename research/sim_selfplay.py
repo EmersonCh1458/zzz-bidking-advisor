@@ -1,15 +1,27 @@
-"""Offline self-play simulator (R1~R5) for Jev state-packet training.
+"""Standalone Self-Play Simulator v2 (R1~R4 + Final Auction) for System 1 (jev_micro).
 
-No screen, no OCR and no input injection: the engine samples a board from the
-same 355-item catalog, plays the four clue rounds under the official venue
-economics, and settles the final auction with the 25% overpay dividend rule.
-``eval_counterfactual`` labels candidate actions with 10 normalized buckets, so
-a snapshot can later be graded either by this rule-based teacher or by a live
-Colab model (``teacher_live_mode``).
+Calibrated against:
+  - 20 full 1080p-verified gameplay matches (6 videos, 95m47s)
+  - 16 real settlement trajectories (settlements.jsonl)
 
-Usage:
-    .venv\\Scripts\\python.exe research/sim_selfplay.py --matches 10 \\
-        --out tests/scratch_sim.jsonl
+Key fixes over legacy research/sim_selfplay.py:
+  1. 10x12 cell-budget board packing (96~118 cells, 20~36 items) instead of fixed 18 items.
+  2. Complete 3-stage round loop: Personal Buy -> Public Clue (GIVEN) -> Clue Auction (BID).
+  3. Full 1*~6* clue catalog with 6 icon families and aggregate/extreme clues
+     (total counts, total cells, category total value, avg unit value, Z-tier, highest quality/value).
+  4. True star-tiered clue auction pricing (Fuhao 1k~6k, Xingui 1k~2.6k, Dazhong 600~1k)
+     and realistic opponent clue bidding (fixes 10x~30x inflated legacy bids).
+  5. True snipe mechanics: R1 locked, R2/R3/R4 3:2:1 cost decay, finishes personal buy
+     before entering snipe stage with a 2*~6* private clue.
+  6. Multi-round opponent vs opponent bidding in Final Auction even when 1P passes;
+     candidate bids anchored to max(final_top, final_min_bid).
+  7. Exact settlement: winner = final_leader_seat; 25% loss dividend paid ONLY to
+     losing seats that placed >= 1 final bid, symmetrically for both 1P and opponents.
+  8. Active hero passives (wanzhou, kafka, lemier, yeshunguang, miyabi, severian,
+     vivian, fioni, pelios, nangongyu, ellen, nicole) mutating real board knowledge.
+  9. Zero quality leakage in partial reveals; exact _Runtime deepcopy in counterfactuals.
+ 10. Per-card counterfactual rollout labels (card_pos_probs[3], card_snipe_probs[3],
+     card_mask[3], card_ev_delta[3]) with a mixed rollout policy pool + Domain Randomization.
 """
 
 from __future__ import annotations
@@ -18,44 +30,41 @@ import argparse
 import copy
 import json
 import math
+import os
 import random
-import sys
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-if __package__ in (None, ""):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import numpy as np
 
-from zzz_auction.behavior import SKILL_COUNTER_DEFAULTS
-from zzz_auction.catalog import Collectible, CollectibleCatalog
-from zzz_auction.hero_skills import (
-    apply_round_start,
-    auction_bonus_items,
-    free_clue_budget,
-    personal_min_stars,
-)
-from zzz_auction.models import (
-    CATEGORY_NAMES,
-    QUALITY_LABELS,
-    ClueOffer,
-    JevStatePacket,
-    MatchEvent,
-    PlayerBehaviorSummary,
-)
-from zzz_auction.policy import VenueEconomics, dividend, load_venue_economics
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_CATALOG_PATH = REPO_ROOT / "data" / "bidking_collectibles.json"
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "sim_config.json"
+DEFAULT_OUT_PATH = REPO_ROOT / "research" / "sim_selfplay_out.jsonl"
 
-PROFILE_FACTORS: Dict[str, Dict[str, float]] = {
-    "aggressive": {"bid": 1.25, "final": 1.05, "snipe_p": 0.30, "buy_p": 0.72},
-    "balanced": {"bid": 1.00, "final": 0.85, "snipe_p": 0.15, "buy_p": 0.58},
-    "conservative": {"bid": 0.72, "final": 0.65, "snipe_p": 0.05, "buy_p": 0.40},
-    "sniper": {"bid": 1.10, "final": 0.95, "snipe_p": 0.45, "buy_p": 0.50},
+QUALITY_LABELS: Dict[int, str] = {1: "C", 2: "B", 3: "A", 4: "S", 5: "Z"}
+CATEGORY_NAMES: Dict[int, str] = {
+    1: "战术装备",
+    2: "工业物资",
+    3: "珠宝饰品",
+    4: "音像文件",
+    5: "收藏纪念",
+    6: "日用服饰",
 }
 
-CLUE_DIMS = ("quality", "category", "outline", "cell_size", "full")
-
-
-ALL_CHARACTERS: Tuple[str, ...] = (
+VENUES: Tuple[str, ...] = ("dazhong", "xingui", "fuhao")
+PHASES: Tuple[str, ...] = (
+    "线索购买",
+    "公共线索",
+    "线索拍卖",
+    "抢拍阶段",
+    "最终拍卖",
+    "结算",
+)
+# Aligned with hero_skills.py (canonical pelios/severian; legacy aliases accepted below)
+CHARS: Tuple[str, ...] = (
     "miyabi",
     "lemier",
     "vivian",
@@ -66,989 +75,1646 @@ ALL_CHARACTERS: Tuple[str, ...] = (
     "nangongyu",
     "ellen",
     "nicole",
-    "perois",
-    "ju_fufu",
+    "pelios",
+    "severian",
 )
 
+# Legacy spellings accepted at API boundaries (mirrors hero_skills.SLUG_ALIASES).
+SLUG_ALIASES: Dict[str, str] = {
+    "pelloy": "pelios",
+    "perois": "pelios",
+    "seve": "severian",
+    "ju_fufu": "severian",
+}
 
-def load_calibrated_priors(priors_path: Optional[Path]) -> List[Dict[str, object]]:
-    """Load opponent_profiles from calibrated_priors.json (isolation: never mutates catalog)."""
-    if not priors_path or not Path(priors_path).exists():
-        return []
-    raw = json.loads(Path(priors_path).read_text(encoding="utf-8"))
-    profiles = raw.get("opponent_profiles") or []
-    return [p for p in profiles if isinstance(p, dict) and p.get("id")]
+
+def canonical_slug(slug: Optional[str]) -> Optional[str]:
+    """Normalise a hero slug to its canonical pelios/severian form."""
+    if slug is None:
+        return None
+    value = str(slug).strip().lower()
+    return SLUG_ALIASES.get(value, value)
 
 
-def _register_priors_profiles(profiles: Sequence[Dict[str, object]]) -> List[Tuple[str, float]]:
-    weighted: List[Tuple[str, float]] = []
-    for p in profiles:
-        pid = str(p["id"])
-        PROFILE_FACTORS[pid] = {
-            "bid": float(p.get("clue_auction_chase_ratio", 1.0)),
-            "final": float(p.get("r5_chase_ceiling_mult", 0.95)),
-            "snipe_p": min(0.85, max(0.02, float(p.get("snipe_rush_prob", 0.2)) * 0.6)),
-            "buy_p": float(p.get("clue_buy_aggressiveness", 0.6)),
+SCOPES: Tuple[str, ...] = (
+    "highest_quality",
+    "highest_value",
+    "max_cells",
+    "random",
+    "specific_quality",
+    "specific_category",
+    "specific_size",
+    "all_items",
+    "random_category",
+    "unknown",
+)
+DIMS: Tuple[str, ...] = ("quality", "category", "outline", "cell_size", "full")
+AGG_DIMS: Tuple[str, ...] = (
+    "count",
+    "total_value",
+    "avg_value",
+    "value",
+    "total_cells",
+)
+EVENT_TYPES: Tuple[str, ...] = (
+    "buy_clue",
+    "bid_clue",
+    "lock_clue",
+    "snipe_rush",
+    "final_bid",
+    "pass",
+)
+
+VENUE_TIER_PROBS: Dict[str, Dict[str, Any]] = {
+    "fuhao": {
+        "value_decay_alpha": 0.14,
+        "tier_probs": {1: 0.130, 2: 0.128, 3: 0.373, 4: 0.326, 5: 0.043},
+    },
+    "xingui": {
+        "value_decay_alpha": 0.65,
+        "tier_probs": {1: 0.44, 2: 0.36, 3: 0.16, 4: 0.035, 5: 0.005},
+    },
+    "dazhong": {
+        "value_decay_alpha": 0.65,
+        "tier_probs": {1: 0.62, 2: 0.28, 3: 0.09, 4: 0.01, 5: 0.0},
+    },
+}
+
+
+@dataclass(frozen=True)
+class Item:
+    item_id: int
+    name: str
+    value: int
+    quality: int  # 1..5 (C..Z)
+    category_id: int  # 1..6
+    category_name: str
+    rows: int
+    cols: int
+    occupied_cells: int
+
+
+class Catalog:
+    def __init__(self, path: Path, venue: str = "fuhao") -> None:
+        self.items: List[Item] = []
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                raw = json.loads(line)
+                ss = raw["shape_size"]
+                self.items.append(
+                    Item(
+                        item_id=int(raw["item_id"]),
+                        name=str(raw["name"]).strip(),
+                        value=int(raw["value"]),
+                        quality=int(raw["quality"]),
+                        category_id=int(raw["category_id"]),
+                        category_name=str(raw["category_name"]).strip(),
+                        rows=int(ss[0]),
+                        cols=int(ss[1]),
+                        occupied_cells=int(raw["occupied_cells"]),
+                    )
+                )
+        self.venue = venue
+        self._weights: List[float] = []
+        self._by_quality: Dict[int, List[int]] = {}
+        self._by_category: Dict[int, List[int]] = {}
+        self._by_cells: Dict[int, List[int]] = {}
+        for it in self.items:
+            self._by_quality.setdefault(it.quality, []).append(it.value)
+            self._by_category.setdefault(it.category_id, []).append(it.value)
+            self._by_cells.setdefault(it.occupied_cells, []).append(it.value)
+        self.set_venue(venue)
+
+    def set_venue(self, venue: str) -> None:
+        self.venue = venue if venue in VENUE_TIER_PROBS else "fuhao"
+        prof = VENUE_TIER_PROBS[self.venue]
+        alpha = float(prof["value_decay_alpha"])
+        tier_probs = prof["tier_probs"]
+
+        def _raw(it: Item) -> float:
+            sf = 1.0 / (it.occupied_cells**0.35)
+            vf = 1.0 / ((max(1000, it.value) / 100000.0) ** alpha)
+            return sf * vf
+
+        totals: Dict[int, float] = {}
+        for it in self.items:
+            totals[it.quality] = totals.get(it.quality, 0.0) + _raw(it)
+        norms = {q: tier_probs.get(q, 0.0) / max(1e-9, t) for q, t in totals.items()}
+        self._weights = [norms.get(it.quality, 0.0) * _raw(it) for it in self.items]
+
+    def sample_board(self, rng: random.Random, cfg_board: Dict[str, Any]) -> List[Item]:
+        min_cells = int(cfg_board.get("min_cells", 96))
+        max_cells = int(cfg_board.get("max_cells", 118))
+        min_items = int(cfg_board.get("min_items", 20))
+        max_items = int(cfg_board.get("max_items", 36))
+        target_cells = rng.randint(min_cells, max_cells)
+        board: List[Item] = []
+        used = 0
+        attempts = 0
+        while used < target_cells and len(board) < max_items and attempts < 200:
+            attempts += 1
+            cand = rng.choices(self.items, weights=self._weights, k=1)[0]
+            if used + cand.occupied_cells <= 120:
+                board.append(cand)
+                used += cand.occupied_cells
+        # Ensure minimum item count if large items filled early
+        while len(board) < min_items and used < 120:
+            small = [it for it in self.items if it.occupied_cells <= 2]
+            cand = rng.choice(small)
+            if used + cand.occupied_cells <= 120:
+                board.append(cand)
+                used += cand.occupied_cells
+            else:
+                break
+        return board
+
+
+# Canonical 1*~6* clue templates calibrated from 20 1080p matches
+CLUE_TEMPLATES: Dict[int, List[Tuple[str, str, Sequence[str], int, Optional[str]]]] = {
+    # (icon, scope, dims, count, fixed_target)
+    1: [
+        ("outline", "random", ("outline",), 1, None),
+        ("diamond", "random", ("category",), 1, None),
+    ],
+    2: [
+        ("outline", "random", ("outline",), 2, None),
+        ("outline", "random", ("outline", "category"), 1, None),
+        ("outline", "max_cells", ("outline",), 1, None),
+        ("diamond", "random", ("quality",), 1, None),
+        ("diamond", "random", ("category",), 2, None),
+        ("diamond", "random", ("category",), 3, None),
+        ("diamond", "max_cells", ("category",), 1, None),
+        ("diamond", "highest_quality", ("quality",), 1, None),
+        ("calc", "specific_quality", ("count",), 1, "C"),
+        ("coin", "specific_quality", ("total_value",), 1, "C"),
+    ],
+    3: [
+        ("outline", "random", ("outline",), 3, None),
+        ("outline", "random", ("outline", "category"), 2, None),
+        ("outline", "max_cells", ("outline", "category"), 1, None),
+        ("outline", "specific_category", ("outline",), 0, None),
+        ("diamond", "random", ("quality",), 2, None),
+        ("diamond", "random", ("category",), 4, None),
+        ("diamond", "random", ("category",), 5, None),
+        ("diamond", "random", ("quality", "category"), 1, None),
+        ("diamond", "max_cells", ("quality", "category"), 1, None),
+        ("diamond", "random_category", ("quality",), 1, None),
+        ("magnifier", "random", ("outline", "quality"), 1, None),
+        ("magnifier", "random", ("outline", "quality", "category"), 1, None),
+        ("magnifier", "random", ("full",), 1, None),
+        ("calc", "specific_quality", ("count",), 1, "B"),
+        ("grid", "specific_quality", ("total_cells",), 1, "B"),
+        ("grid", "highest_quality", ("cell_size",), 1, None),
+        ("coin", "specific_quality", ("total_value",), 1, "B"),
+        ("coin", "max_cells", ("value",), 1, None),
+    ],
+    4: [
+        ("outline", "random", ("outline",), 4, None),
+        ("outline", "random", ("outline", "category"), 3, None),
+        ("outline", "random", ("outline", "category"), 4, None),
+        ("outline", "highest_quality", ("outline",), 1, None),
+        ("outline", "highest_value", ("outline",), 1, None),
+        ("outline", "specific_category", ("outline",), 0, "3"),  # 珠宝饰品
+        ("diamond", "random", ("quality",), 3, None),
+        ("diamond", "random", ("category",), 6, None),
+        ("diamond", "random", ("quality", "category"), 2, None),
+        ("diamond", "random", ("quality", "category"), 3, None),
+        ("diamond", "random_category", ("quality",), 2, None),
+        ("magnifier", "random", ("outline", "quality"), 2, None),
+        ("magnifier", "random", ("outline", "quality", "category"), 2, None),
+        ("magnifier", "random", ("full",), 2, None),
+        ("magnifier", "max_cells", ("full",), 1, None),
+        ("calc", "specific_quality", ("count",), 1, "A"),
+        ("grid", "specific_quality", ("total_cells",), 1, "A"),
+        ("coin", "specific_size", ("avg_value",), 1, None),
+        ("coin", "specific_category", ("avg_value",), 1, None),
+        ("coin", "specific_quality", ("avg_value",), 1, "A"),
+    ],
+    5: [
+        ("outline", "random", ("outline",), 5, None),
+        ("outline", "random", ("outline", "category"), 5, None),
+        ("outline", "highest_value", ("outline", "category"), 1, None),
+        ("outline", "specific_category", ("outline",), 0, "5"),  # 收藏纪念
+        ("diamond", "random", ("quality",), 4, None),
+        ("diamond", "random", ("quality",), 5, None),
+        ("diamond", "random", ("quality", "category"), 4, None),
+        ("diamond", "random", ("quality", "category"), 5, None),
+        ("magnifier", "random", ("outline", "quality"), 3, None),
+        ("magnifier", "random", ("outline", "quality"), 4, None),
+        ("magnifier", "random", ("outline", "quality", "category"), 3, None),
+        ("magnifier", "random", ("full",), 3, None),
+        ("magnifier", "specific_quality", ("outline",), 0, "S"),
+        ("magnifier", "random_category", ("full",), 1, None),
+        ("calc", "all_items", ("count",), 1, None),
+        ("calc", "specific_quality", ("count",), 1, "S"),
+        ("grid", "specific_quality", ("total_cells",), 1, "S"),
+        ("coin", "specific_category", ("total_value",), 1, None),
+        ("coin", "specific_quality", ("avg_value",), 1, "S"),
+        ("coin", "highest_quality", ("value",), 1, None),
+    ],
+    6: [
+        ("outline", "random", ("outline", "category"), 6, None),
+        ("magnifier", "random", ("outline", "quality"), 5, None),
+        ("magnifier", "random", ("outline", "quality"), 6, None),
+        ("magnifier", "random", ("outline", "quality", "category"), 4, None),
+        ("magnifier", "random", ("outline", "quality", "category"), 5, None),
+        ("magnifier", "random", ("full",), 4, None),
+        ("magnifier", "specific_quality", ("outline",), 0, "Z"),
+        ("magnifier", "highest_quality", ("full",), 1, None),
+        ("calc", "specific_quality", ("count",), 1, "Z"),
+        ("grid", "specific_quality", ("total_cells",), 1, "Z"),
+    ],
+}
+
+
+@dataclass
+class ClueCard:
+    card_index: int
+    offer_type: str  # buy | auction | public | snipe
+    stars: int  # 1..6
+    icon: str
+    target_scope: str
+    target_value: Optional[str]
+    reveal_count: int
+    reveal_dims: List[str]
+    price: int
+    current_bid: int = 0
+    current_bidder_seat: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "card_index": self.card_index,
+            "offer_type": self.offer_type,
+            "quality": self.stars,
+            "icon": self.icon,
+            "target_scope": self.target_scope,
+            "target_value": self.target_value,
+            "reveal_count": self.reveal_count,
+            "reveal_dims": list(self.reveal_dims),
+            "price": self.price,
+            "current_bid": self.current_bid,
+            "current_bidder_seat": self.current_bidder_seat,
         }
-        weighted.append((pid, max(0.01, float(p.get("population_weight", 0.1)))))
-    return weighted
 
 
 @dataclass
-class SimConfig:
-    venue: str = "fuhao"
-    seed: int = 7
-    seat_characters: List[str] = field(
-        default_factory=lambda: ["miyabi", "lemier", "vivian", "fioni"]
-    )
-    opponent_profiles: Dict[int, str] = field(
-        default_factory=lambda: {2: "balanced", 3: "aggressive", 4: "sniper"}
-    )
-    teacher_live_mode: bool = False
-    rounds: int = 5  # R1~R4 clue rounds, R5 final auction
-    num_items: int = 18
-    rollouts: int = 4
+class SeatState:
+    seat: int
+    slug: str
+    profile_name: str
+    clue_steps_max: int
+    final_mult: float
+    snipe_p: float
+    buy_p: float
+    spent_est: int = 0
+    clues_won: int = 0
+    known_clue_count: int = 0
+    sniped_rounds: List[int] = field(default_factory=list)
+    free_clues_used: int = 0
+    final_bid: int = 0
+    final_bids_made: int = 0
 
 
 @dataclass
-class _Runtime:
+class Runtime:
     rng: random.Random
-    config: SimConfig
-    econ: VenueEconomics
-    items: List[Collectible]
+    venue: str
+    venue_cfg: Dict[str, Any]
+    sim_cfg: Dict[str, Any]
+    items: List[Item]
     true_value: int
-    ref_min: int
-    ref_max: int
+    seats: Dict[int, SeatState]
     round_num: int = 1
     phase: str = "线索购买"
     sunk_cost: int = 0
     clue_spend: int = 0
     snipe_cost: int = 0
-    final_bid: int = 0
+    # Per-item revealed dimensions for 1P (no quality leakage!)
+    known_dims: Dict[int, set] = field(default_factory=dict)
+    # Aggregate constraints discovered by 1P
+    known_total_items: Optional[int] = None
+    known_quality_counts: Dict[int, int] = field(default_factory=dict)
+    known_category_totals: Dict[int, int] = field(default_factory=dict)
+    known_highest_quality: Optional[int] = None
+    exhausted_qualities: List[int] = field(default_factory=list)
+    exhausted_categories: List[int] = field(default_factory=list)
+    ref_min: int = 0
+    ref_max: int = 0
+    offers: List[ClueCard] = field(default_factory=list)
+    events: List[Dict[str, Any]] = field(default_factory=list)
+    snipe_triggered_by: Optional[int] = None
     final_bids_left: int = 5
     final_top: int = 0
     final_leader_seat: Optional[int] = None
     opp_caps: Dict[int, int] = field(default_factory=dict)
-    offers: List[ClueOffer] = field(default_factory=list)
-    events: List[MatchEvent] = field(default_factory=list)
-    behavior: Dict[int, PlayerBehaviorSummary] = field(default_factory=dict)
-    exhausted_qualities: List[int] = field(default_factory=list)
-    exhausted_categories: List[int] = field(default_factory=list)
-    revealed_indices: set[int] = field(default_factory=set)
-    full_revealed_indices: set[int] = field(default_factory=set)
-    bought_round: int = 0
-    seq: int = 0
-    clues_won: int = 0
-    free_clues_used: int = 0
     done: bool = False
-    info: Dict[str, object] = field(default_factory=dict)
+    info: Dict[str, Any] = field(default_factory=dict)
 
-
-class SimMatchEngine:
-    """Deterministic (seeded) rule engine implementing the Jev packet contract."""
-
-    def __init__(
-        self,
-        catalog: Optional[CollectibleCatalog] = None,
-        config: Optional[SimConfig] = None,
-    ) -> None:
-        self.catalog = catalog or CollectibleCatalog(
-            venue=(config or SimConfig()).venue
+    def fast_clone(self, new_rng: random.Random) -> "Runtime":
+        return Runtime(
+            rng=new_rng,
+            venue=self.venue,
+            venue_cfg=self.venue_cfg,
+            sim_cfg=self.sim_cfg,
+            items=self.items,
+            true_value=self.true_value,
+            seats={
+                k: SeatState(
+                    seat=v.seat,
+                    slug=v.slug,
+                    profile_name=v.profile_name,
+                    clue_steps_max=v.clue_steps_max,
+                    final_mult=v.final_mult,
+                    snipe_p=v.snipe_p,
+                    buy_p=v.buy_p,
+                    spent_est=v.spent_est,
+                    clues_won=v.clues_won,
+                    known_clue_count=v.known_clue_count,
+                    free_clues_used=v.free_clues_used,
+                    sniped_rounds=list(v.sniped_rounds),
+                    final_bid=v.final_bid,
+                    final_bids_made=v.final_bids_made,
+                )
+                for k, v in self.seats.items()
+            },
+            round_num=self.round_num,
+            phase=self.phase,
+            sunk_cost=self.sunk_cost,
+            clue_spend=self.clue_spend,
+            snipe_cost=self.snipe_cost,
+            known_dims={k: set(v) for k, v in self.known_dims.items()},
+            known_total_items=self.known_total_items,
+            known_quality_counts=dict(self.known_quality_counts),
+            known_category_totals=dict(self.known_category_totals),
+            known_highest_quality=self.known_highest_quality,
+            exhausted_qualities=list(self.exhausted_qualities),
+            exhausted_categories=list(self.exhausted_categories),
+            ref_min=self.ref_min,
+            ref_max=self.ref_max,
+            offers=list(self.offers),
+            events=list(self.events),
+            snipe_triggered_by=self.snipe_triggered_by,
+            final_bids_left=self.final_bids_left,
+            final_top=self.final_top,
+            final_leader_seat=self.final_leader_seat,
+            opp_caps=dict(self.opp_caps),
+            done=self.done,
+            info=dict(self.info),
         )
-        self.teacher_callback: Optional[
-            Callable[[JevStatePacket, int], Optional[Dict[str, object]]]
-        ] = None
-        self.rt: _Runtime = None  # type: ignore[assignment]
-        self.reset(config or SimConfig())
 
-    # ---------------------------------------------------------------- setup
-    def set_teacher_callback(
+
+def dividend_25(winner_all_in: int, true_value: int) -> int:
+    return int(math.floor(0.25 * max(0.0, float(winner_all_in) - float(true_value))))
+
+
+def bucketize(value: float, ref_min: int, ref_max: int) -> int:
+    span = max(1.0, float(ref_max) - float(ref_min))
+    pos = (float(value) - float(ref_min)) / span
+    return int(max(0, min(9, math.floor(pos * 10.0))))
+
+
+def encode_snapshot_v2(snap: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy encoder keeping (1, 1, 64) + (1, 3, 16) 100% compatible with jev_inference.py."""
+    s = np.zeros(64, dtype=np.float32)
+    idx = 0
+
+    # 1) Venue one-hot (3)
+    venue = str(snap.get("venue") or "fuhao")
+    if venue in VENUES:
+        s[idx + VENUES.index(venue)] = 1.0
+    idx += 3
+
+    # 2) Round & phase (7)
+    s[idx] = float(snap.get("round_num") or 1) / 5.0
+    idx += 1
+    phase = str(snap.get("phase") or "")
+    if phase in PHASES:
+        s[idx + PHASES.index(phase)] = 1.0
+    idx += 6
+
+    # 3) Sunk cost & reference valuation interval (4)
+    rmin = float(snap.get("ref_min") or 0.0)
+    rmax = float(snap.get("ref_max") or 0.0)
+    scale = max(1.0, rmax - rmin) if rmax > rmin else 1e6
+    s[idx] = min(5.0, float(snap.get("sunk_cost") or 0.0) / scale)
+    s[idx + 1] = min(5.0, rmin / 1e7)
+    s[idx + 2] = min(5.0, rmax / 1e7)
+    s[idx + 3] = min(5.0, scale / 1e7)
+    idx += 4
+
+    # 4) Public board summary (10)
+    bs = snap.get("board_summary") or {}
+    s[idx] = float(bs.get("items_detected") or 0) / 36.0
+    s[idx + 1] = float(bs.get("solid_items") or 0) / 36.0
+    s[idx + 2] = float(bs.get("dashed_items") or 0) / 36.0
+    s[idx + 3] = float(bs.get("total_cells") or 0) / 120.0
+    bq = bs.get("by_quality") or {}
+    for qi, qname in enumerate(("C", "B", "A", "S", "Z")):
+        s[idx + 4 + qi] = float(bq.get(qname) or 0) / 20.0
+    s[idx + 9] = float(len(bs.get("exhausted_qualities") or [])) / 5.0
+    idx += 10
+
+    # 5) Seat characters & behavior (4 * 5 = 20)
+    seat_chars = list(snap.get("seat_characters") or [])
+    beh_map = {int(r.get("seat") or 0): r for r in (snap.get("players_behavior") or [])}
+    for seat in range(1, 5):
+        cslug = seat_chars[seat - 1] if seat - 1 < len(seat_chars) else None
+        cid = (CHARS.index(cslug) + 1) / len(CHARS) if cslug in CHARS else 0.0
+        b = beh_map.get(seat) or {}
+        s[idx] = cid
+        s[idx + 1] = min(5.0, float(b.get("spent_est") or 0) / scale)
+        s[idx + 2] = float(b.get("clues_won") or 0) / 10.0
+        s[idx + 3] = float(b.get("known_clue_count") or 0) / 10.0
+        s[idx + 4] = float(len(b.get("sniped_rounds") or [])) / 4.0
+        idx += 5
+
+    # 6) Recent event stream + known value + final auction state (10)
+    evs = list(snap.get("recent_events") or [])
+    s[idx] = min(1.0, len(evs) / 20.0)
+    denom = max(1, len(evs))
+    for ei, etype in enumerate(EVENT_TYPES):
+        s[idx + 1 + ei] = sum(1 for ev in evs if ev.get("event_type") == etype) / denom
+    s[idx + 7] = sum(1 for ev in evs if ev.get("is_self")) / denom
+    s[idx + 8] = min(5.0, float(bs.get("known_value") or 0) / scale)
+    s[idx + 9] = float(bs.get("full_info_items") or 0) / 36.0
+    idx += 10  # idx is now 54
+
+    # 6b) v5 Zero-cost spare slots state_vec[54:64] from models.py board_summary
+    grey_big = float(bs.get("grey_big_items") or 0)
+    items_det = float(bs.get("items_detected") or 0)
+    solid_it = float(bs.get("solid_items") or 0)
+    full_it = float(bs.get("full_info_items") or 0)
+    tot_it = float(bs.get("total_items") or 0)
+    tot_cells = float(bs.get("total_cells") or 108.0)
+    det_cells = float(bs.get("detected_cells") or (items_det * 3.5))
+    by_cat = bs.get("by_category") or {}
+    ex_cat = bs.get("exhausted_categories") or []
+    by_csz = bs.get("by_cell_size") or {}
+    mid_ref = max(1.0, 0.5 * (rmin + rmax)) if (rmin + rmax) > 0 else 1e6
+    rel_uncert = min(3.0, (rmax - rmin) / mid_ref) if rmax > rmin else 1.0
+    known_ratio = min(2.0, float(bs.get("known_value") or 0) / mid_ref)
+    hi_q_cnt = float(bq.get("S") or 0) + float(bq.get("Z") or 0)
+
+    s[54] = min(2.0, grey_big / 15.0)
+    s[55] = (
+        max(0.0, (tot_it - items_det) / 30.0)
+        if tot_it > 0
+        else max(0.0, (108.0 - det_cells) / 108.0)
+    )
+    s[56] = max(0.0, (max(tot_cells, 100.0) - det_cells) / 120.0)
+    s[57] = min(1.0, len(by_cat) / 10.0)
+    s[58] = min(1.0, len(ex_cat) / 10.0)
+    s[59] = min(1.0, hi_q_cnt / max(1.0, solid_it))
+    s[60] = rel_uncert
+    s[61] = known_ratio
+    s[62] = max(0.0, (items_det - full_it) / 30.0)
+    s[63] = min(1.0, sum(float(v) for v in by_csz.values()) / 25.0)
+
+    # 7) Right-side clue offers -> parallel query vectors (3, 16)
+    _Q_TIER = {"Z": 1.0, "S": 0.85, "A": 0.65, "B": 0.45, "C": 0.20}
+    _HI_CATS = {"珠宝饰品", "古董珍玩", "收藏纪念", "3", "4", "5"}
+    q = np.zeros((3, 16), dtype=np.float32)
+    for ci, offer in enumerate(list(snap.get("clue_offers") or [])[:3]):
+        q[ci, 0] = 1.0
+        q[ci, 1] = float(offer.get("card_index") or (ci + 1)) / 3.0
+        q[ci, 2] = 1.0 if offer.get("offer_type") == "auction" else 0.0
+        q[ci, 3] = float(offer.get("quality") or 0) / 6.0  # 1*..6*
+        q[ci, 4] = min(5.0, float(offer.get("price") or 0) / scale)
+        q[ci, 5] = min(5.0, float(offer.get("current_bid") or 0) / scale)
+        q[ci, 6] = 1.0 if offer.get("current_bidder_seat") == 1 else 0.0
+        q[ci, 7] = float(offer.get("reveal_count") or 0) / 6.0
+        sc = str(offer.get("target_scope") or "unknown")
+        q[ci, 8] = (SCOPES.index(sc) + 1) / len(SCOPES) if sc in SCOPES else 0.0
+        rdims = list(offer.get("reveal_dims") or [])
+        for di, dname in enumerate(DIMS):
+            if dname in rdims:
+                q[ci, 9 + di] = 1.0
+
+        # v5 Spare dims 14 & 15: target_value value-tier + board-gap match score
+        tval = str(offer.get("target_value") or "").strip()
+        if tval in _Q_TIER:
+            tier_score = _Q_TIER[tval]
+        elif sc in ("highest_quality", "highest_value"):
+            tier_score = 0.95
+        elif sc == "max_cells":
+            tier_score = 0.85
+        elif tval in _HI_CATS:
+            tier_score = 0.75
+        elif sc == "specific_category":
+            tier_score = 0.45
+        else:
+            tier_score = 0.50
+        if any(d in rdims for d in AGG_DIMS):
+            tier_score = min(1.0, tier_score + 0.10)
+        q[ci, 14] = float(tier_score)
+
+        is_locked = bool(offer.get("locked") or offer.get("purchased"))
+        if is_locked:
+            gap_match = -1.0
+        elif (("quality" in rdims) or ("full" in rdims)) and grey_big > 0:
+            gap_match = 1.0
+        elif ("outline" in rdims) and s[56] > 0.25:
+            gap_match = 0.80
+        elif any(d in rdims for d in AGG_DIMS) and rel_uncert > 0.35:
+            gap_match = 0.65
+        else:
+            gap_match = 0.20
+        q[ci, 15] = float(gap_match)
+
+    return s[None, None, :], q[None, :, :]
+
+
+class SimEngineV2:
+    def __init__(self, catalog: Catalog, sim_cfg: Dict[str, Any]) -> None:
+        self.catalog = catalog
+        self.sim_cfg = sim_cfg
+        self.rt: Runtime = None  # type: ignore[assignment]
+
+    def _sample_star(
+        self, rng: random.Random, pool_name: str, jitter: float = 0.0
+    ) -> int:
+        raw = self.sim_cfg["star_weights"][pool_name]
+        stars = [int(k) for k, v in raw.items() if float(v) > 0]
+        weights = [float(raw[str(k)]) for k in stars]
+        if jitter > 0.0:
+            weights = [
+                max(0.005, w * rng.uniform(1.0 - jitter, 1.0 + jitter)) for w in weights
+            ]
+        return rng.choices(stars, weights=weights, k=1)[0]
+
+    def _make_card(
         self,
-        callback: Optional[
-            Callable[[JevStatePacket, int], Optional[Dict[str, object]]]
-        ],
-    ) -> None:
-        """Hook for teacher_live_mode: return an opponent action dict or None."""
-        self.teacher_callback = callback
-
-    def reset(self, config: SimConfig) -> JevStatePacket:
-        config = copy.deepcopy(config)
-        if config.venue not in ("dazhong", "xingui", "fuhao"):
-            config.venue = "fuhao"
-        self.catalog.set_venue(config.venue)
-        econ = load_venue_economics(config.venue)
-        rng = random.Random(int(config.seed))
-        weights = [self.catalog.item_weight(item) for item in self.catalog.items]
-        items = rng.choices(
-            self.catalog.items, weights=weights, k=max(6, config.num_items)
+        rng: random.Random,
+        card_index: int,
+        offer_type: str,
+        pool_name: str,
+        dr_noise: float,
+    ) -> ClueCard:
+        stars = self._sample_star(rng, pool_name, jitter=dr_noise)
+        icon, scope, dims, count, fixed_t = rng.choice(CLUE_TEMPLATES[stars])
+        tval = fixed_t
+        if tval is None:
+            if scope == "specific_category":
+                tval = str(rng.randint(1, 6))
+            elif scope == "specific_size":
+                tval = str(rng.choice([1, 2, 4, 6]))
+            elif scope == "specific_quality":
+                tval = rng.choice(["C", "B", "A", "S", "Z"])
+        vcfg = self.rt.venue_cfg
+        if offer_type == "buy":
+            price = int(vcfg["clue_buy_cost"])
+            cur_bid = 0
+        elif offer_type == "auction":
+            price = int(vcfg["auction_start_by_star"][str(stars)])
+            cur_bid = price
+        else:
+            price = 0
+            cur_bid = 0
+        return ClueCard(
+            card_index=card_index,
+            offer_type=offer_type,
+            stars=stars,
+            icon=icon,
+            target_scope=scope,
+            target_value=tval,
+            reveal_count=count,
+            reveal_dims=list(dims),
+            price=price,
+            current_bid=cur_bid,
         )
-        true_value = int(sum(item.value for item in items))
-        # Observable venue item quantiles (independent of true_value, realistic board prior)
-        cat_vals = sorted(int(it.value) for it in self.catalog.items)
-        n_cat = max(1, len(cat_vals))
-        unit_q25 = cat_vals[int(0.25 * (n_cat - 1))]
-        unit_q75 = cat_vals[int(0.75 * (n_cat - 1))]
-        ref_min = max(int(econ.final_min_bid), int(len(items) * unit_q25))
-        ref_max = max(ref_min + 50_000, int(len(items) * unit_q75))
-        behavior = {}
+
+    def reset(
+        self,
+        *,
+        venue: str = "fuhao",
+        seed: int = 7,
+        ood_mode: bool = False,
+        seat_chars: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        rng = random.Random(int(seed))
+        self.catalog.set_venue(venue)
+        vcfg = self.sim_cfg["venues"][venue]
+        items = self.catalog.sample_board(rng, self.sim_cfg["board"])
+        true_value = sum(it.value for it in items)
+
+        chars = (
+            [canonical_slug(c) or c for c in seat_chars]
+            if seat_chars
+            else [rng.choice(CHARS) for _ in range(4)]
+        )
+        prof_dict = self.sim_cfg[
+            "opponent_profiles_ood" if ood_mode else "opponent_profiles_id"
+        ]
+        pnames = list(prof_dict.keys())
+        pweights = [float(prof_dict[k]["weight"]) for k in pnames]
+        dr = self.sim_cfg.get("domain_randomization") or {}
+        dr_on = bool(dr.get("enabled", True))
+        fm_jit = float(dr.get("final_mult_jitter", 0.15)) if dr_on else 0.0
+        sp_jit = float(dr.get("snipe_p_jitter", 0.08)) if dr_on else 0.0
+
+        seats: Dict[int, SeatState] = {}
         for seat in range(1, 5):
-            slug = (
-                config.seat_characters[seat - 1]
-                if seat - 1 < len(config.seat_characters)
-                else None
+            pname = rng.choices(pnames, weights=pweights, k=1)[0]
+            p = prof_dict[pname]
+            seats[seat] = SeatState(
+                seat=seat,
+                slug=chars[seat - 1],
+                profile_name=pname,
+                clue_steps_max=int(p["clue_steps_max"]),
+                final_mult=max(
+                    0.45, float(p["final_mult"]) + rng.uniform(-fm_jit, fm_jit)
+                ),
+                snipe_p=min(
+                    0.80, max(0.01, float(p["snipe_p"]) + rng.uniform(-sp_jit, sp_jit))
+                ),
+                buy_p=float(p["buy_p"]),
             )
-            behavior[seat] = PlayerBehaviorSummary(seat=seat, character_slug=slug)
-            if slug in SKILL_COUNTER_DEFAULTS:
-                behavior[seat].skill_counter = dict(SKILL_COUNTER_DEFAULTS[slug])
-        self.rt = _Runtime(
+
+        self.rt = Runtime(
             rng=rng,
-            config=config,
-            econ=econ,
+            venue=venue,
+            venue_cfg=vcfg,
+            sim_cfg=self.sim_cfg,
             items=items,
             true_value=true_value,
-            ref_min=ref_min,
-            ref_max=ref_max,
-            behavior=behavior,
+            seats=seats,
         )
-        self.rt.phase = "线索购买"
+        self._recompute_ref_interval()
         self._enter_round(1)
-        return self._packet()
-
-    # --------------------------------------------------------------- helpers
-    def _slug(self, seat: int) -> Optional[str]:
-        chars = self.rt.config.seat_characters
-        return chars[seat - 1] if seat - 1 < len(chars) else None
-
-    def _seat_of_slug(self, slug: str) -> int:
-        for seat in range(1, 5):
-            if self._slug(seat) == slug:
-                return seat
-        return 4
-
-    def _profile(self, seat: int) -> str:
-        profile = self.rt.config.opponent_profiles.get(seat, "balanced")
-        return profile if profile in PROFILE_FACTORS else "balanced"
+        return self.snapshot()
 
     def _emit(
         self,
         event_type: str,
         seat: int,
-        *,
         cost: int = 0,
         card_index: Optional[int] = None,
         target_bid: Optional[int] = None,
-    ) -> MatchEvent:
-        self.rt.seq += 1
-        event = MatchEvent(
-            seq=self.rt.seq,
-            round_num=self.rt.round_num,
-            phase=self.rt.phase,
-            seat=int(seat),
-            character_slug=self._slug(seat),
-            event_type=event_type,
-            card_index=card_index,
-            cost_delta=int(cost),
-            target_bid=target_bid,
-            is_self=(int(seat) == 1),
+    ) -> None:
+        self.rt.events.append(
+            {
+                "round_num": self.rt.round_num,
+                "phase": self.rt.phase,
+                "seat": seat,
+                "character_slug": self.rt.seats[seat].slug,
+                "event_type": event_type,
+                "card_index": card_index,
+                "cost_delta": int(cost),
+                "target_bid": target_bid,
+                "is_self": seat == 1,
+            }
         )
-        self.rt.events.append(event)
-        row = self.rt.behavior[seat]
+        st = self.rt.seats[seat]
         if cost:
-            row.spent_est += int(cost)
+            st.spent_est += int(cost)
         if event_type in ("buy_clue", "snipe_rush"):
-            row.clues_won += 1
-            row.known_clue_count += 1
-            if self._slug(seat) == "fioni" and event_type == "snipe_rush":
-                row.skill_counter["snipe_bonus_clues"] = (
-                    row.skill_counter.get("snipe_bonus_clues", 0) + 2
-                )
-        elif event_type in ("bid_clue", "lock_clue"):
-            row.known_clue_count += 1
-        return event
+            st.clues_won += 1
+            st.known_clue_count += 1
+        elif event_type == "bid_clue":
+            st.known_clue_count += 1
 
-    def _reveal_from_offer(self, offer: Optional[ClueOffer], extra_full: int = 0) -> None:
-        """Reveal hidden board items matching an acquired clue offer (observable progress)."""
+    def _reveal_card_to_self(self, card: ClueCard, extra_full: int = 0) -> None:
         items = self.rt.items
-        unrevealed = [i for i in range(len(items)) if i not in self.rt.revealed_indices]
-        if not unrevealed and extra_full <= 0:
-            return
-        count = int(offer.reveal_count or 1) if offer is not None else 1
-        scope = str(offer.target_scope or "random") if offer is not None else "random"
-        tval = str(offer.target_value or "") if offer is not None else ""
-        dims = list(offer.reveal_dims or []) if offer is not None else ["full"]
-        is_full = ("full" in dims) or (len(dims) >= 2)
+        dims = set(card.reveal_dims)
+        scope = card.target_scope
+        tval = card.target_value
+        cnt = int(card.reveal_count)
 
-        def _score_cand(idx: int) -> Tuple[int, float]:
-            it = items[idx]
-            match = 0
-            if scope == "highest_quality":
-                match = int(it.quality)
-            elif scope == "specific_quality" and QUALITY_LABELS.get(it.quality) == tval:
-                match = 10
-            elif scope == "specific_category" and str(it.category_id) == tval:
-                match = 10
-            elif scope == "specific_size" and str(it.occupied_cells) == tval:
-                match = 10
-            return (match, self.rt.rng.random())
-
-        ranked = sorted(unrevealed, key=_score_cand, reverse=True)
-        chosen = ranked[: max(1, count)]
-        for idx in chosen:
-            self.rt.revealed_indices.add(idx)
-            if is_full:
-                self.rt.full_revealed_indices.add(idx)
-        if extra_full > 0:
-            not_full = [i for i in range(len(items)) if i not in self.rt.full_revealed_indices]
-            self.rt.rng.shuffle(not_full)
-            for idx in not_full[:extra_full]:
-                self.rt.revealed_indices.add(idx)
-                self.rt.full_revealed_indices.add(idx)
-        known_val = sum(items[i].value for i in self.rt.full_revealed_indices)
-        # Recompute tight observable [ref_min, ref_max] from revealed full/outline items + remaining cell budget
-        outline_only = self.rt.revealed_indices - self.rt.full_revealed_indices
-        rem_items = max(0, len(items) - len(self.rt.full_revealed_indices))
-        cat_vals = sorted(int(it.value) for it in self.catalog.items)
-        n_cat = max(1, len(cat_vals))
-        q25 = cat_vals[int(0.25 * (n_cat - 1))]
-        q75 = cat_vals[int(0.75 * (n_cat - 1))]
-        if outline_only:
-            out_min, out_max = 0, 0
-            for idx in outline_only:
-                q_matches = [int(it.value) for it in self.catalog.items if it.quality == items[idx].quality]
-                out_min += min(q_matches) if q_matches else q25
-                out_max += max(q_matches) if q_matches else q75
-            unknown_rem = max(0, len(items) - len(self.rt.revealed_indices))
-            self.rt.ref_min = max(self.rt.ref_min, int(known_val + out_min + unknown_rem * q25 * 0.85))
-            self.rt.ref_max = max(self.rt.ref_min + 10_000, min(self.rt.ref_max, int(known_val + out_max + unknown_rem * q75 * 1.15)))
-        elif known_val > 0:
-            self.rt.ref_min = max(self.rt.ref_min, int(known_val + rem_items * q25 * 0.85))
-            self.rt.ref_max = max(self.rt.ref_min + 10_000, min(self.rt.ref_max, int(known_val + rem_items * q75 * 1.15)))
-
-    def _apply_skills(self, round_num: int) -> None:
-        notes = apply_round_start(
-            self._slug(1),
-            round_num,
-            self.rt.exhausted_qualities,
-            self.rt.exhausted_categories,
-        )
-        self.rt.info.setdefault("skill_notes", []).extend(notes)
-
-    def _make_offers(self, offer_type: str) -> List[ClueOffer]:
-        rng = self.rt.rng
-        econ = self.rt.econ
-        offers: List[ClueOffer] = []
-        for index in range(1, 4):
-            scope = rng.choice(
-                [
-                    "highest_quality",
-                    "random",
-                    "specific_quality",
-                    "specific_category",
-                    "specific_size",
-                ]
-            )
-            target_value: object = None
-            if scope == "specific_quality":
-                quality = rng.choice([1, 2, 3, 4, 5])
-                target_value = QUALITY_LABELS[quality]
-            elif scope == "specific_category":
-                target_value = str(rng.choice([1, 2, 3, 4, 5, 6]))
-            elif scope == "specific_size":
-                target_value = str(rng.choice([1, 2, 4, 6, 9]))
-            dims = rng.choice(
-                [
-                    ["quality"],
-                    ["category"],
-                    ["outline"],
-                    ["cell_size"],
-                    ["quality", "category"],
-                    ["full"],
-                ]
-            )
-            count = rng.choice([1, 1, 2, 3, 4])
-            price = int(econ.clue_buy_cost)
-            text = (
-                f"显示{count}件{'随机' if scope == 'random' else ''}藏品的"
-                + "+".join(dims)
-            )
-            offers.append(
-                ClueOffer(
-                    card_index=index,
-                    offer_type="auction" if offer_type == "auction" else "buy",
-                    quality=rng.choice([3, 4, 4, 5]),
-                    price=price,
-                    current_bid=price if offer_type == "auction" else 0,
-                    high_bid=price if offer_type == "auction" else 0,
-                    timer_sec=None,
-                    target_scope=scope,
-                    target_value=target_value,
-                    reveal_count=count,
-                    reveal_dims=dims,
-                    text=text,
-                    raw_text=text,
+        # Aggregate clues (count / total_value / avg_value / total_cells / highest_quality)
+        if scope == "all_items" and "count" in dims:
+            self.rt.known_total_items = len(items)
+        elif scope == "highest_quality" and dims == {"quality"}:
+            self.rt.known_highest_quality = max(it.quality for it in items)
+        elif scope == "specific_quality" and tval in ("C", "B", "A", "S", "Z"):
+            q_id = {"C": 1, "B": 2, "A": 3, "S": 4, "Z": 5}[tval]
+            if "count" in dims:
+                self.rt.known_quality_counts[q_id] = sum(
+                    1 for it in items if it.quality == q_id
                 )
-            )
-        return offers
+            elif "outline" in dims:
+                for i, it in enumerate(items):
+                    if it.quality == q_id:
+                        self.rt.known_dims.setdefault(i, set()).update(
+                            {"outline", "quality"}
+                        )
+                if q_id not in self.rt.exhausted_qualities:
+                    self.rt.exhausted_qualities.append(q_id)
+        elif scope == "specific_category" and tval and tval.isdigit():
+            c_id = int(tval)
+            if "total_value" in dims:
+                self.rt.known_category_totals[c_id] = sum(
+                    it.value for it in items if it.category_id == c_id
+                )
+            elif "outline" in dims:
+                for i, it in enumerate(items):
+                    if it.category_id == c_id:
+                        self.rt.known_dims.setdefault(i, set()).update(
+                            {"outline", "category"}
+                        )
+                if c_id not in self.rt.exhausted_categories:
+                    self.rt.exhausted_categories.append(c_id)
+        elif scope == "random_category":
+            c_pick = self.rt.rng.randint(1, 6)
+            for i, it in enumerate(items):
+                if it.category_id == c_pick:
+                    s = self.rt.known_dims.setdefault(i, set())
+                    if "full" in dims:
+                        s.update({"full", "outline", "quality", "category"})
+                    else:
+                        s.update({"quality", "category"})
+        else:
+            # Item-targeted reveals (zero quality leakage: only add dims actually granted!)
+            all_idx = list(range(len(items)))
+            if scope == "highest_quality":
+                max_q = max(it.quality for it in items)
+                cands = [i for i in all_idx if items[i].quality == max_q]
+            elif scope == "highest_value":
+                max_v = max(it.value for it in items)
+                cands = [i for i in all_idx if items[i].value == max_v]
+            elif scope == "max_cells":
+                max_c = max(it.occupied_cells for it in items)
+                cands = [i for i in all_idx if items[i].occupied_cells == max_c]
+            else:
+                cands = all_idx
+            self.rt.rng.shuffle(cands)
+            chosen = cands[: max(1, cnt)]
+            for i in chosen:
+                s = self.rt.known_dims.setdefault(i, set())
+                if "full" in dims:
+                    s.update({"full", "outline", "quality", "category"})
+                else:
+                    s.update(
+                        dims & {"outline", "quality", "category", "cell_size", "value"}
+                    )
+
+        if extra_full > 0:
+            not_full = [
+                i
+                for i in range(len(items))
+                if "full" not in self.rt.known_dims.get(i, set())
+            ]
+            self.rt.rng.shuffle(not_full)
+            for i in not_full[:extra_full]:
+                self.rt.known_dims.setdefault(i, set()).update(
+                    {"full", "outline", "quality", "category"}
+                )
+
+        self._recompute_ref_interval()
+
+    def _recompute_ref_interval(self) -> None:
+        """Strictly observable [ref_min, ref_max] without leaking unrevealed item qualities."""
+        items = self.rt.items
+        cat_vals = sorted(it.value for it in self.catalog.items)
+        q25 = cat_vals[int(0.25 * (len(cat_vals) - 1))]
+        q75 = cat_vals[int(0.75 * (len(cat_vals) - 1))]
+        lo, hi = 0.0, 0.0
+        for i, it in enumerate(items):
+            kd = self.rt.known_dims.get(i, set())
+            if "full" in kd or "value" in kd:
+                lo += it.value
+                hi += it.value
+            elif "quality" in kd:
+                qv = self.catalog._by_quality.get(it.quality) or [q25, q75]
+                lo += min(qv)
+                hi += max(qv)
+            elif "outline" in kd:
+                cv = self.catalog._by_cells.get(it.occupied_cells) or [q25, q75]
+                lo += min(cv)
+                hi += max(cv)
+            elif "category" in kd:
+                catv = self.catalog._by_category.get(it.category_id) or [q25, q75]
+                lo += min(catv)
+                hi += max(catv)
+            else:
+                lo += q25 * 0.6
+                hi += q75 * 1.4
+        # Tighten with known category totals and Z-tier count if revealed
+        known_cat_sum = sum(self.rt.known_category_totals.values())
+        if known_cat_sum > 0:
+            lo = max(lo, float(known_cat_sum))
+        if 5 in self.rt.known_quality_counts:
+            z_cnt = self.rt.known_quality_counts[5]
+            zv = self.catalog._by_quality.get(5) or [500_000]
+            lo = max(lo, z_cnt * min(zv))
+            if z_cnt == 0:
+                hi = min(hi, float(self.rt.venue_cfg["recommended_capital"]) * 1.15)
+        self.rt.ref_min = max(int(self.rt.venue_cfg["final_min_bid"]), int(lo))
+        self.rt.ref_max = max(self.rt.ref_min + 50_000, int(hi))
+
+    def _apply_round_start_passives(self, round_num: int) -> None:
+        slug = self.rt.seats[1].slug
+        items = self.rt.items
+        if slug == "kafka" and round_num == 1:
+            self.rt.known_quality_counts[5] = sum(1 for it in items if it.quality == 5)
+            self._recompute_ref_interval()
+        elif slug == "miyabi" and round_num in (1, 2, 3):
+            q_id = round_num  # R1=C, R2=B, R3=A
+            for i, it in enumerate(items):
+                if it.quality == q_id:
+                    self.rt.known_dims.setdefault(i, set()).update(
+                        {"outline", "quality"}
+                    )
+            if q_id not in self.rt.exhausted_qualities:
+                self.rt.exhausted_qualities.append(q_id)
+            self._recompute_ref_interval()
+        elif slug == "lemier" and round_num == 4:
+            for i in range(len(items)):
+                self.rt.known_dims.setdefault(i, set()).add("quality")
+            self.rt.exhausted_qualities = [1, 2, 3, 4, 5]
+            self._recompute_ref_interval()
+        elif slug == "yeshunguang" and round_num in (1, 2, 3):
+            rem = [c for c in range(1, 7) if c not in self.rt.exhausted_categories]
+            if rem:
+                c_pick = self.rt.rng.choice(rem)
+                for i, it in enumerate(items):
+                    if it.category_id == c_pick:
+                        self.rt.known_dims.setdefault(i, set()).update(
+                            {"outline", "quality", "category"}
+                        )
+                self.rt.exhausted_categories.append(c_pick)
+                self._recompute_ref_interval()
+        elif slug == "nangongyu" and round_num == 1:
+            for c_id in (3, 5):
+                for i, it in enumerate(items):
+                    if it.category_id == c_id:
+                        self.rt.known_dims.setdefault(i, set()).update(
+                            {"outline", "category"}
+                        )
+                if c_id not in self.rt.exhausted_categories:
+                    self.rt.exhausted_categories.append(c_id)
+            self._recompute_ref_interval()
 
     def _enter_round(self, round_num: int) -> None:
         self.rt.round_num = round_num
         self.rt.phase = "线索购买"
-        self.rt.bought_round = 0
-        self._apply_skills(round_num)
-        self.rt.offers = self._make_offers("buy")
-        # Opponents buy their personal clue when their profile says so.
-        for seat in range(2, 5):
-            profile = PROFILE_FACTORS[self._profile(seat)]
-            if self.rt.rng.random() < profile["buy_p"]:
-                cost = self.rt.econ.clue_buy_cost
+        self.rt.snipe_triggered_by = None
+        self._apply_round_start_passives(round_num)
+        dr = self.sim_cfg.get("domain_randomization") or {}
+        dr_noise = (
+            float(dr.get("star_weight_dirichlet_noise", 0.0))
+            if dr.get("enabled", True)
+            else 0.0
+        )
+        pool = "buy_wanzhou" if self.rt.seats[1].slug == "wanzhou" else "buy_default"
+        self.rt.offers = [
+            self._make_card(self.rt.rng, i, "buy", pool, dr_noise) for i in range(1, 4)
+        ]
+
+        # Opponents decide personal buy (and in R2~R4 may trigger snipe during buy phase!)
+        for seat in (2, 3, 4):
+            st = self.rt.seats[seat]
+            if self.rt.rng.random() < st.buy_p:
+                cost = (
+                    0
+                    if (st.slug == "pelios" and st.free_clues_used < 3)
+                    else int(self.rt.venue_cfg["clue_buy_cost"])
+                )
+                if cost == 0 and st.slug == "pelios":
+                    st.free_clues_used += 1
                 self._emit("buy_clue", seat, cost=cost, card_index=1)
+            # True rule: R1 snipe is LOCKED; R2~R4 opponent may trigger snipe (does NOT interrupt 1P buy!)
+            if round_num >= 2 and self.rt.snipe_triggered_by is None:
+                ch = st.snipe_p + (0.18 if st.slug == "fioni" else 0.0)
+                if self.rt.rng.random() < ch:
+                    scost = int(
+                        self.rt.venue_cfg["early_bid_costs"].get(str(round_num), 0)
+                    )
+                    self.rt.snipe_triggered_by = seat
+                    st.sniped_rounds.append(round_num)
+                    self._emit("snipe_rush", seat, cost=scost, target_bid=scost)
+
+    def _enter_public_then_auction(self) -> None:
+        # If someone triggered snipe during this round's buy phase, skip public & auction -> go to snipe -> final!
+        if self.rt.snipe_triggered_by is not None:
+            self.rt.phase = "抢拍阶段"
+            if self.rt.snipe_triggered_by == 1:
+                hidden = self._make_card(self.rt.rng, 1, "snipe", "snipe_hidden", 0.0)
+                self._reveal_card_to_self(
+                    hidden, extra_full=2 if self.rt.seats[1].slug == "fioni" else 0
+                )
+            self._enter_final()
+            return
+
+        # Stage B: Public Clue (GIVEN, shared by all players!)
+        self.rt.phase = "公共线索"
+        pub = self._make_card(self.rt.rng, 1, "public", "public", 0.0)
+        self._reveal_card_to_self(pub)
+        for seat in (1, 2, 3, 4):
+            self.rt.seats[seat].known_clue_count += 1
+
+        # Stage C: Clue Auction (BID, 3 parallel cards with star-tiered start prices!)
+        self.rt.phase = "线索拍卖"
+        pool = "auction_r4" if self.rt.round_num >= 4 else "auction_r1_r3"
+        dr = self.sim_cfg.get("domain_randomization") or {}
+        dr_noise = (
+            float(dr.get("star_weight_dirichlet_noise", 0.0))
+            if dr.get("enabled", True)
+            else 0.0
+        )
+        self.rt.offers = [
+            self._make_card(self.rt.rng, i, "auction", pool, dr_noise)
+            for i in range(1, 4)
+        ]
 
     def _enter_final(self) -> None:
-        self.rt.round_num = self.rt.config.rounds
+        self.rt.round_num = 5
         self.rt.phase = "最终拍卖"
         self.rt.offers = []
         self.rt.final_bids_left = 5
-        self.rt.final_bid = 0
-        mid = (self.rt.ref_min + self.rt.ref_max) / 2.0
+        # True opponents anchor on noisy perception of true_value * final_mult within venue overpay range
+        lo_m, hi_m = self.rt.venue_cfg.get("opp_overpay_range", [0.75, 1.20])
         caps: Dict[int, int] = {}
-        for seat in range(2, 5):
-            factor = PROFILE_FACTORS[self._profile(seat)]["final"]
-            caps[seat] = int(mid * factor * self.rt.rng.uniform(0.9, 1.1))
+        for seat in (2, 3, 4):
+            st = self.rt.seats[seat]
+            # Opponents with more clues have tighter perception around true_value
+            noise = max(0.08, 0.28 - 0.025 * st.known_clue_count)
+            perceived = self.rt.true_value * self.rt.rng.uniform(
+                1.0 - noise, 1.0 + noise
+            )
+            mult = min(hi_m, max(lo_m, st.final_mult))
+            caps[seat] = int(perceived * mult)
         self.rt.opp_caps = caps
-        # Opening opponent bid if any opponent values above final_min_bid
-        min_open = int(self.rt.econ.final_min_bid)
+
+        min_open = int(self.rt.venue_cfg["final_min_bid"])
         eager = [s for s, c in caps.items() if c >= min_open]
         if eager:
             opener = self.rt.rng.choice(eager)
             self.rt.final_top = min_open
             self.rt.final_leader_seat = opener
+            self.rt.seats[opener].final_bid = min_open
+            self.rt.seats[opener].final_bids_made += 1
             self._emit("final_bid", opener, cost=0, target_bid=min_open)
         else:
             self.rt.final_top = 0
             self.rt.final_leader_seat = None
 
-    def _maybe_opponent_snipe(self) -> bool:
-        if self.rt.round_num >= self.rt.config.rounds:
-            return False
-        for seat in range(2, 5):
-            profile = PROFILE_FACTORS[self._profile(seat)]
-            chance = profile["snipe_p"]
-            if self._slug(seat) == "fioni":
-                chance += 0.25
-            if self.rt.rng.random() < chance:
-                cost = int(self.rt.econ.early_bid_costs.get(self.rt.round_num, 0) or 0)
-                self.rt.phase = "抢拍阶段"
-                self._emit("snipe_rush", seat, cost=cost, target_bid=cost)
-                if self._slug(seat) == "fioni":
-                    self.rt.behavior[seat].skill_counter["snipe_bonus_clues"] = (
-                        self.rt.behavior[seat].skill_counter.get("snipe_bonus_clues", 0)
-                        + 2
-                    )
-                self._enter_final()
-                return True
-        return False
-
-    # ------------------------------------------------------------------ step
-    def step(
-        self, action: Dict[str, object]
-    ) -> Tuple[JevStatePacket, bool, Dict[str, object]]:
-        if self.rt.done:
-            return self._packet(), True, dict(self.rt.info)
-        kind = str(action.get("type", "pass"))
-        if kind == "buy":
-            self._action_buy(action)
-        elif kind == "bid_step":
-            self._action_bid(action)
-        elif kind == "snipe":
-            self._action_snipe(action)
-        elif kind == "final_bid":
-            self._action_final_bid(action)
-        else:
-            self._action_pass()
-        return self._packet(), self.rt.done, dict(self.rt.info)
-
-    def _action_buy(self, action: Dict[str, object]) -> None:
-        if self.rt.phase != "线索购买" or self.rt.bought_round == self.rt.round_num:
-            self._action_pass()
-            return
-        card_index = int(action.get("card_index") or 1)
-        offer = next(
-            (o for o in self.rt.offers if o.card_index == card_index),
-            self.rt.offers[0] if self.rt.offers else None,
-        )
-        if offer is None:
-            self._action_pass()
-            return
-        slug = self._slug(1)
-        min_stars = personal_min_stars(slug)
-        if min_stars and int(offer.quality or 0) < min_stars:
-            self.rt.info["last_error"] = f"角色硬约束：只买 {min_stars}★+ 线索"
-            self._action_pass()
-            return
-        free_left = free_clue_budget(slug, self.rt.free_clues_used)
-        cost = 0 if free_left > 0 else int(offer.price or self.rt.econ.clue_buy_cost)
-        if free_left > 0:
-            self.rt.free_clues_used += 1
-        self.rt.clue_spend += cost
-        self.rt.sunk_cost += cost
-        self.rt.bought_round = self.rt.round_num
-        self._emit("buy_clue", 1, cost=cost, card_index=card_index)
-        extra = auction_bonus_items(slug)
-        if extra:
-            self.rt.info["last_bonus_full_items"] = extra
-        self._reveal_from_offer(offer, extra_full=extra)
-        # Auction phase follows the personal purchase directly in this model.
-        self.rt.phase = "线索拍卖"
-        self.rt.offers = [
-            offer.model_copy(
-                update={
-                    "offer_type": "auction",
-                    "current_bid": int(self.rt.econ.clue_buy_cost),
-                    "high_bid": int(self.rt.econ.clue_buy_cost),
-                }
-            )
-            for offer in self._make_offers("auction")
-        ]
-
-    def _action_bid(self, action: Dict[str, object]) -> None:
-        if self.rt.phase != "线索拍卖" or not self.rt.offers:
-            self._action_pass()
-            return
-        card_index = int(action.get("card_index") or 1)
-        offer = next(
-            (o for o in self.rt.offers if o.card_index == card_index),
-            self.rt.offers[0],
-        )
-        amount = int(
-            action.get("amount") or offer.current_bid or self.rt.econ.clue_buy_cost
-        )
-        amount = max(amount, int(offer.current_bid or 0))
-        profile = PROFILE_FACTORS[self._profile(3)]
-        grade = 40_000 + 20_000 * int(offer.quality or 3)
-        opponent_bid = int(grade * profile["bid"] * self.rt.rng.uniform(0.8, 1.2))
-        if amount > opponent_bid:
-            self.rt.clue_spend += amount
-            self.rt.sunk_cost += amount
-            self.rt.clues_won += 1
-            self._emit(
-                "buy_clue", 1, cost=amount, card_index=card_index, target_bid=amount
-            )
-            bonus = auction_bonus_items(self._slug(1))
-            if bonus:
-                self.rt.info["last_bonus_full_items"] = bonus
-            self._reveal_from_offer(offer, extra_full=bonus)
-        else:
-            winner = self._seat_of_slug("fioni") if self._slug(3) == "fioni" else 3
-            self._emit(
-                "bid_clue",
-                winner,
-                cost=0,
-                card_index=card_index,
-                target_bid=opponent_bid,
-            )
-            self.rt.behavior[winner].spent_est += opponent_bid
-        self._finish_round()
-
-    def _action_snipe(self, action: Dict[str, object]) -> None:
-        if not (2 <= self.rt.round_num < self.rt.config.rounds):
-            self._action_pass()
-            return
-        cost = int(self.rt.econ.early_bid_costs.get(self.rt.round_num, 0) or 0)
-        self.rt.snipe_cost += cost
-        self.rt.sunk_cost += cost
-        self.rt.phase = "抢拍阶段"
-        self._emit("snipe_rush", 1, cost=cost, target_bid=cost)
-        self.rt.clues_won += 1
-        bonus = 2 if self._slug(1) == "fioni" else 0
-        if bonus:
-            self.rt.behavior[1].skill_counter["snipe_bonus_clues"] = (
-                self.rt.behavior[1].skill_counter.get("snipe_bonus_clues", 0) + 2
-            )
-        self.rt.info["self_snipe_bonus_clues"] = bonus
-        self._reveal_from_offer(None, extra_full=1 + bonus)
-        self._enter_final()
-
-    def _action_final_bid(self, action: Dict[str, object]) -> None:
-        if self.rt.phase not in ("最终拍卖", "出价阶段"):
-            self._action_pass()
-            return
-        if self.rt.final_bids_left <= 0:
-            self._settle()
-            return
-        step_values = list(self.rt.econ.positive_steps) or [250_000]
-        amount = action.get("amount")
-        if amount is None:
-            base = max(self.rt.final_bid, self.rt.econ.final_min_bid - step_values[0])
-            amount = int(base + step_values[0])
-        amount = int(amount)
-        if amount <= self.rt.final_bid:
-            amount = self.rt.final_bid + step_values[0]
-        self.rt.final_bid = amount
-        self.rt.final_bids_left -= 1
-        self.rt.final_leader_seat = 1
-        self._emit("final_bid", 1, cost=0, target_bid=amount)
-        # Step-by-step opponent counter-bidding along real positive_steps up to opp_caps
-        step_choices = list(self.rt.econ.positive_steps) or [250_000]
-        cur_top = max(self.rt.final_top, amount)
-        contenders = [s for s in (2, 3, 4) if int(self.rt.opp_caps.get(s, 0)) > cur_top]
-        if contenders:
-            actor = self.rt.rng.choice(contenders)
-            raise_step = int(self.rt.rng.choice(step_choices))
-            new_top = amount + raise_step
-            self.rt.final_top = max(self.rt.final_top, new_top)
-            self.rt.final_leader_seat = actor
-            self._emit("final_bid", actor, cost=0, target_bid=self.rt.final_top)
-        else:
-            for seat in (2, 3, 4):
-                if seat != self.rt.final_leader_seat:
-                    self._emit("pass", seat, cost=0)
-        if self.rt.final_bids_left <= 0:
-            self._settle()
-
-    def _action_pass(self) -> None:
-        if self.rt.phase in ("最终拍卖", "出价阶段"):
-            self._settle()
-            return
-        if self.rt.phase == "线索购买":
-            self.rt.phase = "线索拍卖"
-            self.rt.offers = [
-                offer.model_copy(
-                    update={
-                        "offer_type": "auction",
-                        "current_bid": int(self.rt.econ.clue_buy_cost),
-                        "high_bid": int(self.rt.econ.clue_buy_cost),
-                    }
-                )
-                for offer in self._make_offers("auction")
+    def _run_opponent_final_bidding(self) -> None:
+        """Let opponents bid against each other up to second-highest cap (even when 1P passes)."""
+        steps = list(self.rt.venue_cfg["positive_steps"])
+        min_open = int(self.rt.venue_cfg["final_min_bid"])
+        for _ in range(15):
+            cur = self.rt.final_top
+            leader = self.rt.final_leader_seat
+            contenders = [
+                s
+                for s in (2, 3, 4)
+                if s != leader
+                and self.rt.seats[s].final_bids_made < 5
+                and self.rt.opp_caps.get(s, 0)
+                >= (cur + steps[0] if cur > 0 else min_open)
             ]
-            return
-        if self.rt.phase == "线索拍卖":
-            self.rt.clue_spend += 0
-            self._emit("pass", 1, cost=0)
-            self._finish_round()
-            return
-        self._finish_round()
+            if not contenders:
+                break
+            actor = self.rt.rng.choice(contenders)
+            if cur == 0:
+                new_bid = min_open
+            else:
+                # Choose large step if far below cap, else small step
+                if (
+                    len(steps) > 1
+                    and self.rt.opp_caps[actor] >= cur + steps[1] * 1.25
+                    and self.rt.rng.random() < 0.45
+                ):
+                    new_bid = cur + steps[1]
+                else:
+                    new_bid = cur + steps[0]
+            self.rt.final_top = new_bid
+            self.rt.final_leader_seat = actor
+            self.rt.seats[actor].final_bid = new_bid
+            self.rt.seats[actor].final_bids_made += 1
+            self._emit("final_bid", actor, cost=0, target_bid=new_bid)
 
-    def _finish_round(self) -> None:
-        if self.rt.round_num >= 4:
-            self._enter_final()
-            return
-        if self._maybe_opponent_snipe():
-            return
-        self._enter_round(self.rt.round_num + 1)
+    def step(
+        self, action: Dict[str, Any]
+    ) -> Tuple[Dict[str, Any], bool, Dict[str, Any]]:
+        if self.rt.done:
+            return self.snapshot(), True, dict(self.rt.info)
+        kind = str(action.get("type", "pass"))
+        if self.rt.phase == "线索购买":
+            if kind == "buy":
+                cid = int(action.get("card_index") or 1)
+                card = next(
+                    (c for c in self.rt.offers if c.card_index == cid),
+                    self.rt.offers[0],
+                )
+                st1 = self.rt.seats[1]
+                cost = (
+                    0
+                    if (st1.slug == "pelios" and st1.free_clues_used < 3)
+                    else card.price
+                )
+                if cost == 0 and st1.slug == "pelios":
+                    st1.free_clues_used += 1
+                self.rt.clue_spend += cost
+                self.rt.sunk_cost += cost
+                self._emit("buy_clue", 1, cost=cost, card_index=card.card_index)
+                self._reveal_card_to_self(card)
+                # Vivian passive: R2/R3 steal 1 opponent clue after personal buy
+                if st1.slug == "vivian" and self.rt.round_num in (2, 3):
+                    stolen = self._make_card(self.rt.rng, 1, "buy", "buy_default", 0.0)
+                    self._reveal_card_to_self(stolen)
+            elif (
+                kind == "snipe"
+                and self.rt.round_num >= 2
+                and self.rt.snipe_triggered_by is None
+            ):
+                scost = int(
+                    self.rt.venue_cfg["early_bid_costs"].get(str(self.rt.round_num), 0)
+                )
+                self.rt.snipe_cost += scost
+                self.rt.sunk_cost += scost
+                self.rt.snipe_triggered_by = 1
+                self.rt.seats[1].sniped_rounds.append(self.rt.round_num)
+                self._emit("snipe_rush", 1, cost=scost, target_bid=scost)
+            else:
+                self._emit("pass", 1, cost=0)
+            self._enter_public_then_auction()
+        elif self.rt.phase == "线索拍卖":
+            if kind == "bid_step" and self.rt.offers:
+                cid = int(action.get("card_index") or 1)
+                card = next(
+                    (c for c in self.rt.offers if c.card_index == cid),
+                    self.rt.offers[0],
+                )
+                step_sz = card.price  # True rule: bid step == star-tiered start price!
+                # Realistic opponent max willingness: 0..clue_steps_max steps above start
+                opp_max_bids = []
+                for seat in (2, 3, 4):
+                    st = self.rt.seats[seat]
+                    if self.rt.rng.random() < (0.20 + 0.10 * card.stars):
+                        n_steps = self.rt.rng.randint(0, max(1, st.clue_steps_max))
+                        opp_max_bids.append((seat, card.price + n_steps * step_sz))
+                best_opp_seat, best_opp_bid = (
+                    max(opp_max_bids, key=lambda x: x[1]) if opp_max_bids else (None, 0)
+                )
+                my_cap = int(action.get("amount") or (card.price + 2 * step_sz))
+                if (
+                    my_cap >= best_opp_bid + (step_sz if best_opp_bid > 0 else 0)
+                    and my_cap >= card.price
+                ):
+                    pay = (
+                        max(card.price, best_opp_bid + step_sz)
+                        if best_opp_bid > 0
+                        else card.price
+                    )
+                    self.rt.clue_spend += pay
+                    self.rt.sunk_cost += pay
+                    self._emit(
+                        "buy_clue",
+                        1,
+                        cost=pay,
+                        card_index=card.card_index,
+                        target_bid=pay,
+                    )
+                    bonus = 2 if self.rt.seats[1].slug == "severian" else 0
+                    self._reveal_card_to_self(card, extra_full=bonus)
+                elif best_opp_seat is not None:
+                    self._emit(
+                        "bid_clue",
+                        best_opp_seat,
+                        cost=best_opp_bid,
+                        card_index=card.card_index,
+                        target_bid=best_opp_bid,
+                    )
+            else:
+                self._emit("pass", 1, cost=0)
+            if self.rt.round_num >= 4:
+                self._enter_final()
+            else:
+                self._enter_round(self.rt.round_num + 1)
+        elif self.rt.phase == "最终拍卖":
+            steps = list(self.rt.venue_cfg["positive_steps"])
+            min_open = int(self.rt.venue_cfg["final_min_bid"])
+            if kind == "final_bid" and self.rt.final_bids_left > 0:
+                min_legal = (
+                    self.rt.final_top + steps[0] if self.rt.final_top > 0 else min_open
+                )
+                amt = max(min_legal, int(action.get("amount") or min_legal))
+                self.rt.final_top = amt
+                self.rt.final_leader_seat = 1
+                self.rt.seats[1].final_bid = amt
+                self.rt.seats[1].final_bids_made += 1
+                self.rt.final_bids_left -= 1
+                self._emit("final_bid", 1, cost=0, target_bid=amt)
+                # One opponent counter-bid step if any opponent cap exceeds amt
+                contenders = [
+                    s
+                    for s in (2, 3, 4)
+                    if self.rt.seats[s].final_bids_made < 5
+                    and self.rt.opp_caps.get(s, 0) >= amt + steps[0]
+                ]
+                if contenders:
+                    actor = self.rt.rng.choice(contenders)
+                    new_top = amt + steps[0]
+                    self.rt.final_top = new_top
+                    self.rt.final_leader_seat = actor
+                    self.rt.seats[actor].final_bid = new_top
+                    self.rt.seats[actor].final_bids_made += 1
+                    self._emit("final_bid", actor, cost=0, target_bid=new_top)
+                else:
+                    self._settle()
+                    return self.snapshot(), True, dict(self.rt.info)
+                if self.rt.final_bids_left <= 0:
+                    self._run_opponent_final_bidding()
+                    self._settle()
+            else:
+                self._emit("pass", 1, cost=0)
+                self._run_opponent_final_bidding()
+                self._settle()
+        return self.snapshot(), self.rt.done, dict(self.rt.info)
 
     def _settle(self) -> None:
         if self.rt.done:
             return
         self.rt.phase = "结算"
-        entry = int(self.rt.econ.entry_fee)
-        self_net: int
-        if self.rt.final_bid > self.rt.final_top:
-            winner = 1
-            winner_all_in = (
-                entry + self.rt.clue_spend + self.rt.snipe_cost + self.rt.final_bid
-            )
-            self_net = self.rt.true_value - winner_all_in
-            nets = {1: self_net}
-            for seat in range(2, 5):
-                row = self.rt.behavior[seat]
-                nets[seat] = -(entry + row.spent_est)
+        entry = int(self.rt.venue_cfg["entry_fee"])
+        winner = self.rt.final_leader_seat
+        nets: Dict[int, int] = {}
+        if winner is None:
+            for s in (1, 2, 3, 4):
+                nets[s] = -(entry + self.rt.seats[s].spent_est)
+            winner_all_in = 0
+            payout = 0
         else:
-            winner = 3
-            for seat in (2, 3, 4):
-                row = self.rt.behavior[seat]
-                if (
-                    row.spent_est + self.rt.final_top
-                    >= self.rt.behavior[winner].spent_est + self.rt.final_top
-                ):
-                    winner = seat
-                    break
-            winner_all_in = (
-                entry + self.rt.behavior[winner].spent_est + self.rt.final_top
-            )
-            payout = int(dividend(winner_all_in, self.rt.true_value))
-            self_net = int(payout) - (entry + self.rt.clue_spend + self.rt.snipe_cost)
-            nets = {1: self_net}
-            for seat in range(2, 5):
-                row = self.rt.behavior[seat]
-                if seat == winner:
-                    nets[seat] = self.rt.true_value - winner_all_in
+            w_st = self.rt.seats[winner]
+            winner_all_in = entry + w_st.spent_est + self.rt.final_top
+            w_net = self.rt.true_value - winner_all_in
+            payout = dividend_25(
+                winner_all_in, self.rt.true_value
+            )  # >0 iff winner lost money
+            for s in (1, 2, 3, 4):
+                st = self.rt.seats[s]
+                if s == winner:
+                    nets[s] = w_net
                 else:
-                    nets[seat] = int(payout) - (entry + row.spent_est)
+                    # True rule: ONLY losing seats with >= 1 final bid receive 25% loss dividend!
+                    div = payout if st.final_bids_made > 0 else 0
+                    nets[s] = div - (entry + st.spent_est)
         self.rt.done = True
-        self.rt.info.update(
-            {
-                "winner_seat": winner,
-                "true_value": self.rt.true_value,
-                "winner_all_in": winner_all_in,
-                "nets": {str(k): int(v) for k, v in nets.items()},
-                "self_net": int(self_net),
-                "dividend": int(max(0, self_net)) if winner != 1 else 0,
-                "sunk_cost": self.rt.sunk_cost,
-                "ref_min": self.rt.ref_min,
-                "ref_max": self.rt.ref_max,
-            }
-        )
-        self._packet()
-
-    # -------------------------------------------------------------- packets
-    def _board_summary(self) -> Dict[str, object]:
-        by_quality: Dict[str, int] = {}
-        by_category: Dict[str, int] = {}
-        known_value = 0
-        for idx, item in enumerate(self.rt.items):
-            if idx in self.rt.revealed_indices:
-                q = QUALITY_LABELS.get(item.quality, str(item.quality))
-                by_quality[q] = by_quality.get(q, 0) + 1
-                c = CATEGORY_NAMES.get(item.category_id, str(item.category_id))
-                by_category[c] = by_category.get(c, 0) + 1
-            if idx in self.rt.full_revealed_indices:
-                known_value += int(item.value)
-        solid_cnt = len(self.rt.revealed_indices)
-        full_cnt = len(self.rt.full_revealed_indices)
-        return {
-            "items_detected": len(self.rt.items),
-            "solid_items": solid_cnt,
-            "dashed_items": max(0, len(self.rt.items) - solid_cnt),
-            "grey_big_items": max(0, solid_cnt - full_cnt),
-            "full_info_items": full_cnt,
-            "known_value": known_value,
-            "by_quality": by_quality,
-            "by_category": by_category,
-            "exhausted_qualities": list(self.rt.exhausted_qualities),
-            "exhausted_categories": list(self.rt.exhausted_categories),
-            "total_items": len(self.rt.items),
-            "total_cells": int(sum(item.occupied_cells for item in self.rt.items)),
-            "sim_seed": self.rt.config.seed,
+        self.rt.info = {
+            "winner_seat": winner,
+            "true_value": self.rt.true_value,
+            "winner_all_in": winner_all_in,
+            "final_top": self.rt.final_top,
+            "dividend_per_bidder": payout,
+            "nets": {str(k): int(v) for k, v in nets.items()},
+            "self_net": int(nets[1]),
+            "snipe_happened": self.rt.snipe_triggered_by is not None,
         }
 
-    def _packet(self) -> JevStatePacket:
-        seat_chars = [self._slug(seat) if seat <= 4 else None for seat in range(1, 5)]
-        return JevStatePacket(
-            seat_characters=seat_chars,
-            venue=self.rt.config.venue,
-            round_num=self.rt.round_num,
-            phase=self.rt.phase,
-            sunk_cost=self.rt.sunk_cost,
-            ref_min=self.rt.ref_min,
-            ref_max=self.rt.ref_max,
-            board_summary=self._board_summary(),
-            players_behavior=[
-                self.rt.behavior[seat] for seat in sorted(self.rt.behavior)
+    def snapshot(self) -> Dict[str, Any]:
+        by_q: Dict[str, int] = {}
+        by_c: Dict[str, int] = {}
+        known_val = 0
+        solid = 0
+        dashed = 0
+        grey_big = 0
+        full_cnt = 0
+        detected_cells = 0
+        by_cell_size: Dict[str, int] = {}
+        for i, it in enumerate(self.rt.items):
+            kd = self.rt.known_dims.get(i, set())
+            if not kd:
+                continue
+            detected_cells += it.occupied_cells
+            if "outline" in kd or "full" in kd:
+                solid += 1
+                if (
+                    ("quality" not in kd)
+                    and ("full" not in kd)
+                    and it.occupied_cells > 1
+                ):
+                    grey_big += 1
+            else:
+                dashed += 1
+            if "full" in kd:
+                full_cnt += 1
+                known_val += it.value
+            if "quality" in kd:
+                qn = QUALITY_LABELS[it.quality]
+                by_q[qn] = by_q.get(qn, 0) + 1
+            if "category" in kd:
+                cn = CATEGORY_NAMES[it.category_id]
+                by_c[cn] = by_c.get(cn, 0) + 1
+            if "cell_size" in kd or "outline" in kd or "full" in kd:
+                ck = str(it.occupied_cells)
+                by_cell_size[ck] = by_cell_size.get(ck, 0) + 1
+        return {
+            "seat_characters": [self.rt.seats[s].slug for s in (1, 2, 3, 4)],
+            "venue": self.rt.venue,
+            "round_num": self.rt.round_num,
+            "phase": self.rt.phase,
+            "sunk_cost": self.rt.sunk_cost,
+            "ref_min": self.rt.ref_min,
+            "ref_max": self.rt.ref_max,
+            "final_top": self.rt.final_top,
+            "final_bids_left": self.rt.final_bids_left,
+            "board_summary": {
+                "items_detected": solid + dashed,
+                "solid_items": solid,
+                "dashed_items": dashed,
+                "grey_big_items": grey_big,
+                "full_info_items": full_cnt,
+                "known_value": known_val,
+                "by_quality": by_q,
+                "by_category": by_c,
+                "by_cell_size": by_cell_size,
+                "exhausted_qualities": list(self.rt.exhausted_qualities),
+                "exhausted_categories": list(self.rt.exhausted_categories),
+                "total_items": self.rt.known_total_items or len(self.rt.items),
+                "total_cells": sum(it.occupied_cells for it in self.rt.items),
+                "detected_cells": detected_cells,
+            },
+            "players_behavior": [
+                {
+                    "seat": s,
+                    "character_slug": self.rt.seats[s].slug,
+                    "spent_est": self.rt.seats[s].spent_est,
+                    "clues_won": self.rt.seats[s].clues_won,
+                    "known_clue_count": self.rt.seats[s].known_clue_count,
+                    "sniped_rounds": list(self.rt.seats[s].sniped_rounds),
+                }
+                for s in (1, 2, 3, 4)
             ],
-            clue_offers=list(self.rt.offers),
-            recent_events=list(self.rt.events[-80:]),
-            parse_confidence="high",
-            warnings=[],
-            timestamp=float(self.rt.config.seed),
-            suggested_action=self._suggestion(),
-        )
+            "clue_offers": [c.to_dict() for c in self.rt.offers],
+            "recent_events": list(self.rt.events[-40:]),
+        }
 
-    def _suggestion(self) -> str:
-        if self.rt.done:
-            return "本局已结算"
-        if self.rt.phase == "线索购买":
-            return "购买信息增益最高的线索卡"
-        if self.rt.phase == "线索拍卖":
-            return "仅当 Max WTP 高于当前价时跟拍"
-        if self.rt.phase == "最终拍卖":
-            return f"剩余出价 {self.rt.final_bids_left} 次，按步长加价或吃分红"
-        return "观察阶段"
-
-    # ------------------------------------------------------------ heuristic
-    def _heuristic_action(self) -> Dict[str, object]:
+    def policy_action(self, policy_name: str = "balanced") -> Dict[str, Any]:
+        """Mixed rollout policy pool to prevent single-heuristic echo chamber."""
         if self.rt.done:
             return {"type": "pass"}
         if self.rt.phase == "线索购买":
-            best = None
-            best_score = -1
-            for offer in self.rt.offers:
-                score = len(offer.reveal_dims or []) * 2 + int(offer.reveal_count or 0)
-                if best is None or score > best_score:
-                    best, best_score = offer, score
-            if best is not None and self.rt.rng.random() < 0.75:
-                return {"type": "buy", "card_index": best.card_index}
-            return {"type": "pass"}
+            best = max(
+                self.rt.offers,
+                key=lambda c: (
+                    c.stars * 2
+                    + c.reveal_count
+                    + (2 if c.icon in ("coin", "calc", "grid") else 0)
+                ),
+            )
+            if (
+                policy_name == "aggressive"
+                and self.rt.round_num >= 2
+                and self.rt.rng.random() < 0.20
+            ):
+                return {"type": "snipe"}
+            buy_prob = {
+                "conservative": 0.65,
+                "balanced": 0.85,
+                "dividend_hunter": 0.70,
+                "aggressive": 0.95,
+            }.get(policy_name, 0.85)
+            return (
+                {"type": "buy", "card_index": best.card_index}
+                if self.rt.rng.random() < buy_prob
+                else {"type": "pass"}
+            )
         if self.rt.phase == "线索拍卖":
-            offer = self.rt.offers[0] if self.rt.offers else None
-            price = int(offer.current_bid or 0) if offer else 0
-            cap = (self.rt.ref_min + self.rt.ref_max) * 0.05
-            if offer is not None and price <= cap:
+            best = max(self.rt.offers, key=lambda c: c.stars * 2 + c.reveal_count)
+            mult = {
+                "conservative": 1,
+                "balanced": 2,
+                "dividend_hunter": 1,
+                "aggressive": 4,
+            }.get(policy_name, 2)
+            if best.stars >= (4 if policy_name == "conservative" else 3):
                 return {
                     "type": "bid_step",
-                    "card_index": offer.card_index,
-                    "amount": price + max(1, int(self.rt.econ.clue_buy_cost * 0.2)),
+                    "card_index": best.card_index,
+                    "amount": best.price * (1 + mult),
                 }
             return {"type": "pass"}
-        if self.rt.phase in ("最终拍卖", "出价阶段"):
+        if self.rt.phase == "最终拍卖":
             if self.rt.final_bids_left <= 0:
                 return {"type": "pass"}
-            mid = (self.rt.ref_min + self.rt.ref_max) / 2.0
-            if self.rt.final_bid < mid * 0.60:
-                steps = list(self.rt.econ.positive_steps) or [250_000]
-                return {
-                    "type": "final_bid",
-                    "amount": max(
-                        int(self.rt.econ.final_min_bid),
-                        self.rt.final_bid + int(steps[0]),
-                    ),
-                }
+            steps = list(self.rt.venue_cfg["positive_steps"])
+            min_open = int(self.rt.venue_cfg["final_min_bid"])
+            next_bid = (
+                self.rt.final_top + steps[0] if self.rt.final_top > 0 else min_open
+            )
+            mid = 0.5 * (self.rt.ref_min + self.rt.ref_max)
+            # Dividend hunter: always place at least 1 low bid to unlock 25% loss dividend!
+            if policy_name == "dividend_hunter":
+                if self.rt.seats[1].final_bids_made == 0 and next_bid <= mid * 0.85:
+                    return {"type": "final_bid", "amount": next_bid}
+                return {"type": "pass"}
+            cap_ratio = {
+                "conservative": 0.62,
+                "balanced": 0.78,
+                "aggressive": 0.95,
+            }.get(policy_name, 0.78)
+            if next_bid <= mid * cap_ratio:
+                return {"type": "final_bid", "amount": next_bid}
             return {"type": "pass"}
         return {"type": "pass"}
 
-    # ------------------------------------------------------- counterfactual
-    def eval_counterfactual(
-        self,
-        snapshot: JevStatePacket,
-        candidate_actions: Optional[Sequence[Dict[str, object]]] = None,
-        rollouts: Optional[int] = None,
-    ) -> Dict[str, object]:
-        """Roll every candidate action to settlement from the snapshot.
+    def eval_per_card_counterfactual(self, rollouts: int = 8) -> Dict[str, Any]:
+        """CRN (Common Random Numbers) paired counterfactual rollouts.
 
-        Returns per-action 10-bucket labels plus the best ``choice_bucket`` and
-        ``noul_pos_prob`` aggregated over the rollouts.
+        Labels `card_pos_probs` as marginal advantage probability relative to PASS:
+          p_adv = sigmoid((ev_card - ev_pass) / tau)
+        so 0.50 is exact break-even vs PASS, >0.55 is clear positive EV, <0.45 is clear negative EV.
         """
-        actions = list(candidate_actions or default_candidates(snapshot))
-        k = int(rollouts or self.rt.config.rollouts or 4)
-        base = copy.deepcopy(self.rt)
-        seed = int(snapshot.board_summary.get("sim_seed", self.rt.config.seed) or 0)
-        snapshot_rt = self._fast_forward(seed, snapshot)
-        results: List[Dict[str, object]] = []
-        ref_min = snapshot.ref_min or int(seed * 0)
-        ref_max = snapshot.ref_max or 0
-        if not ref_min or not ref_max:
-            econ_scale = max(1, int(self.rt.econ.recommended_capital))
-            ref_min = ref_min or int(econ_scale * 0.15)
-            ref_max = ref_max or int(econ_scale * 0.65)
-        for idx, action in enumerate(actions):
-            nets: List[int] = []
-            for draw in range(k):
-                self.rt = copy.deepcopy(snapshot_rt)
-                self.rt.rng = random.Random(
-                    base.rng.randint(0, 10**9) + idx * 131 + draw
+        base_rt = self.rt
+        base_seed = base_rt.rng.randint(0, 10**9)
+        policies = list(self.sim_cfg.get("rollout_policy_pool") or ["balanced"])
+        # Common Random Numbers: lock identical (seed_k, policy_k) across PASS and all 3 cards
+        crn_seeds = [base_seed + k * 1009 for k in range(rollouts)]
+        crn_pols = [policies[(base_seed + k) % len(policies)] for k in range(rollouts)]
+
+        card_pos = [0.5, 0.5, 0.5]
+        card_abs_pos = [0.0, 0.0, 0.0]
+        card_snipe = [0.0, 0.0, 0.0]
+        card_mask = [0.0, 0.0, 0.0]
+        card_ev = [0.0, 0.0, 0.0]
+
+        def _rollout_crn(act: Dict[str, Any]) -> Tuple[List[float], float, float]:
+            nets, snipes = [], []
+            for k in range(rollouts):
+                self.rt = base_rt.fast_clone(random.Random(crn_seeds[k]))
+                pol = crn_pols[k]
+                self.step(act)
+                guard = 0
+                while not self.rt.done and guard < 40:
+                    self.step(self.policy_action(pol))
+                    guard += 1
+                nets.append(float(self.rt.info.get("self_net", 0.0)))
+                snipes.append(1.0 if self.rt.info.get("snipe_happened") else 0.0)
+            abs_pos_p = sum(1 for n in nets if n > 0) / max(1, len(nets))
+            snp_p = sum(snipes) / max(1, len(snipes))
+            return nets, abs_pos_p, snp_p
+
+        def _adv_prob(ev_delta: float, tau: float) -> float:
+            z = max(-12.0, min(12.0, float(ev_delta) / max(1.0, float(tau))))
+            return 1.0 / (1.0 + math.exp(-z))
+
+        pass_nets, _, _ = _rollout_crn({"type": "pass"})
+        pass_ev = sum(pass_nets) / max(1, len(pass_nets))
+        rec_cap = float(base_rt.venue_cfg.get("recommended_capital", 4000000))
+
+        if base_rt.phase in ("线索购买", "线索拍卖") and base_rt.offers:
+            for ci, offer in enumerate(base_rt.offers[:3]):
+                if base_rt.phase == "线索购买":
+                    act = {"type": "buy", "card_index": offer.card_index}
+                    cost_ref = float(max(1000, offer.price))
+                else:
+                    act = {
+                        "type": "bid_step",
+                        "card_index": offer.card_index,
+                        "amount": offer.price * 3,
+                    }
+                    cost_ref = float(max(1000, offer.price * 3))
+                nets, abs_pos_p, snp_p = _rollout_crn(act)
+                ev_delta = sum(nets[k] - pass_nets[k] for k in range(rollouts)) / max(
+                    1, rollouts
                 )
-                self.step(dict(action))
-                steps = 0
-                while not self.rt.done and steps < 40:
-                    self.step(self._heuristic_action())
-                    steps += 1
-                info = dict(self.rt.info)
-                nets.append(int(info.get("self_net", 0) or 0))
-            mean_net = sum(nets) / max(1, len(nets))
-            results.append(
-                {
-                    "action": dict(action),
-                    "mean_net": round(mean_net, 1),
-                    "min_net": min(nets) if nets else 0,
-                    "max_net": max(nets) if nets else 0,
-                    "score_bucket": bucketize(mean_net, ref_min, ref_max),
-                    "noul_pos_prob": round(
-                        sum(1 for n in nets if n > 0) / max(1, len(nets)), 3
-                    ),
-                }
+                tau = max(cost_ref * 2.5, rec_cap * 0.004)
+                card_pos[ci] = round(_adv_prob(ev_delta, tau), 4)
+                card_abs_pos[ci] = round(abs_pos_p, 4)
+                card_snipe[ci] = round(snp_p, 4)
+                card_mask[ci] = 1.0
+                card_ev[ci] = round(ev_delta, 1)
+        elif base_rt.phase == "最终拍卖":
+            steps = list(base_rt.venue_cfg["positive_steps"])
+            min_open = int(base_rt.venue_cfg["final_min_bid"])
+            b1 = base_rt.final_top + steps[0] if base_rt.final_top > 0 else min_open
+            b2 = (
+                base_rt.final_top + (steps[1] if len(steps) > 1 else steps[0] * 2)
+                if base_rt.final_top > 0
+                else min_open + steps[0]
             )
-        best = max(results, key=lambda row: float(row["mean_net"])) if results else None
-        self.rt = base
+            tau_final = max(float(steps[0]) * 0.5, rec_cap * 0.04)
+            for ci, act in enumerate(
+                [
+                    {"type": "pass"},
+                    {"type": "final_bid", "amount": b1},
+                    {"type": "final_bid", "amount": b2},
+                ]
+            ):
+                nets, abs_pos_p, snp_p = _rollout_crn(act)
+                ev_delta = sum(nets[k] - pass_nets[k] for k in range(rollouts)) / max(
+                    1, rollouts
+                )
+                card_pos[ci] = round(_adv_prob(ev_delta, tau_final), 4)
+                card_abs_pos[ci] = round(abs_pos_p, 4)
+                card_snipe[ci] = round(snp_p, 4)
+                card_mask[ci] = 1.0
+                card_ev[ci] = round(ev_delta, 1)
+
+        self.rt = base_rt
         return {
-            "ref_min": ref_min,
-            "ref_max": ref_max,
-            "candidates": results,
-            "choice_bucket": int(best["score_bucket"]) if best else 0,
-            "noul_pos_prob": float(best["noul_pos_prob"]) if best else 0.0,
-            "best_action": dict(best["action"]) if best else None,
+            "card_pos_probs": card_pos,
+            "card_abs_pos_probs": card_abs_pos,
+            "card_snipe_probs": card_snipe,
+            "card_mask": card_mask,
+            "card_ev_delta": card_ev,
+            "pass_ev": round(pass_ev, 1),
         }
 
-    def _fast_forward(self, seed: int, snapshot: JevStatePacket) -> _Runtime:
-        config = copy.deepcopy(self.rt.config if self.rt else SimConfig(seed=seed))
-        config.seed = seed
-        config.venue = snapshot.venue or config.venue
-        self.reset(config)
+
+def _worker_chunk(
+    args: Tuple[str, str, str, int, int, int, int, bool],
+) -> Tuple[List[str], int, float]:
+    catalog_s, config_s, venue, start_idx, end_idx, seed, rollouts, ood_mode = args
+    sim_cfg = json.loads(Path(config_s).read_text(encoding="utf-8"))
+    catalog = Catalog(Path(catalog_s))
+    engine = SimEngineV2(catalog, sim_cfg)
+    venues = VENUES if venue == "all" else (venue,)
+    policies = list(sim_cfg.get("rollout_policy_pool") or ["balanced"])
+    lines: List[str] = []
+    wins = 0
+    total_net = 0.0
+
+    for m_idx in range(start_idx, end_idx):
+        m_rng = random.Random(int(seed) + m_idx * 1009)
+        v = m_rng.choice(venues)
+        snap = engine.reset(venue=v, seed=seed + m_idx * 17, ood_mode=ood_mode)
+        traj: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+        pol = m_rng.choice(policies)
         guard = 0
-        while (
-            not self.rt.done
-            and self.rt.round_num < max(1, int(snapshot.round_num))
-            and guard < 20
-        ):
-            self.step({"type": "pass"})
+        while not engine.rt.done and guard < 40:
+            cf = engine.eval_per_card_counterfactual(rollouts=rollouts)
+            traj.append((snap, cf))
+            act = engine.policy_action(pol)
+            snap, _, _ = engine.step(act)
             guard += 1
-        if not self.rt.done and self.rt.phase != snapshot.phase and snapshot.phase:
-            self.step({"type": "pass"})
-        self.rt.sunk_cost = int(snapshot.sunk_cost or self.rt.sunk_cost)
-        if snapshot.players_behavior:
-            self.rt.behavior = {
-                row.seat: row.model_copy(deep=True) for row in snapshot.players_behavior
+        info = engine.rt.info
+        true_val = int(info.get("true_value", 0))
+        opp_top = int(info.get("final_top", 0))
+        if info.get("winner_seat") == 1:
+            wins += 1
+        total_net += float(info.get("self_net", 0.0))
+
+        for step_i, (st_snap, cf) in enumerate(traj):
+            rmin = int(st_snap.get("ref_min") or 0)
+            rmax = int(st_snap.get("ref_max") or 1)
+            row = {
+                "match_index": m_idx,
+                "step_index": step_i,
+                "venue": v,
+                "ood_mode": ood_mode,
+                "snapshot": st_snap,
+                "labels": {
+                    "card_pos_probs": cf["card_pos_probs"],
+                    "card_snipe_probs": cf["card_snipe_probs"],
+                    "card_mask": cf["card_mask"],
+                    "card_ev_delta": cf["card_ev_delta"],
+                    "score_bucket": bucketize(true_val, rmin, rmax),
+                    "choice_bucket": bucketize(opp_top, rmin, rmax),
+                    "true_value": true_val,
+                    "final_top": opp_top,
+                    "self_net": int(info.get("self_net", 0)),
+                },
             }
-        if snapshot.clue_offers:
-            self.rt.offers = [
-                offer.model_copy(deep=True) for offer in snapshot.clue_offers
-            ]
-        return copy.deepcopy(self.rt)
+            lines.append(json.dumps(row, ensure_ascii=False))
+    return lines, wins, total_net
 
 
-def bucketize(value: float, ref_min: int, ref_max: int) -> int:
-    span = max(1.0, float(ref_max) - float(ref_min))
-    position = (float(value) - float(ref_min)) / span
-    return int(max(0, min(9, math.floor(position * 10.0))))
-
-
-def default_candidates(packet: JevStatePacket) -> List[Dict[str, object]]:
-    phase = packet.phase or ""
-    if phase == "线索购买":
-        cards = [o.card_index for o in packet.clue_offers if o.offer_type == "buy"] or [
-            1
-        ]
-        return [{"type": "pass"}] + [
-            {"type": "buy", "card_index": card} for card in cards[:3]
-        ]
-    if phase == "线索拍卖":
-        cards = [
-            o.card_index for o in packet.clue_offers if o.offer_type == "auction"
-        ] or [1]
-        return [{"type": "pass"}] + [
-            {
-                "type": "bid_step",
-                "card_index": card,
-                "amount": int(
-                    next(
-                        (
-                            o.current_bid
-                            for o in packet.clue_offers
-                            if o.card_index == card
-                        ),
-                        0,
-                    )
-                    or 0
-                ),
-            }
-            for card in cards[:3]
-        ]
-    if phase in ("最终拍卖", "出价阶段"):
-        base = int(packet.sunk_cost or 0)
-        return [
-            {"type": "pass"},
-            {"type": "final_bid", "amount": base + 250_000},
-            {"type": "final_bid", "amount": base + 750_000},
-        ]
-    return [{"type": "pass"}]
-
-
-def run_batch(
-    num_matches: int,
-    out_jsonl: Path,
+def generate_dataset(
     *,
-    venue: str = "fuhao",
-    seed: int = 7,
+    catalog_path: Path = DEFAULT_CATALOG_PATH,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    out_jsonl: Path = DEFAULT_OUT_PATH,
+    num_matches: int = 200,
+    venue: str = "all",
+    seed: int = 42,
     rollouts: int = 4,
-    priors_path: Optional[Path] = None,
-    step_level: bool = False,
-) -> Dict[str, object]:
-    """Play ``num_matches`` heuristic matches and export one JSONL dataset."""
-    loaded_profiles = load_calibrated_priors(priors_path)
-    weighted_profiles = _register_priors_profiles(loaded_profiles)
-    profile_ids = [w[0] for w in weighted_profiles] or list(PROFILE_FACTORS.keys())
-    profile_weights = [w[1] for w in weighted_profiles] or [1.0] * len(profile_ids)
+    ood_mode: bool = False,
+    workers: int = 0,
+) -> Dict[str, Any]:
+    n_workers = workers if workers > 0 else max(1, min(12, os.cpu_count() or 1))
+    num_matches = int(num_matches)
+    n_workers = min(n_workers, max(1, num_matches))
 
-    master_rng = random.Random(int(seed))
-    venues_pool = ("dazhong", "xingui", "fuhao") if venue == "all" else (venue,)
-    engine = SimMatchEngine(config=SimConfig(venue=venues_pool[0], seed=seed, rollouts=rollouts))
+    chunks: List[Tuple[str, str, str, int, int, int, int, bool]] = []
+    # Split into fine-grained chunks for balanced load
+    n_chunks = max(n_workers * 2, 1) if n_workers > 1 else 1
+    step = max(1, (num_matches + n_chunks - 1) // n_chunks)
+    for st in range(0, num_matches, step):
+        ed = min(num_matches, st + step)
+        chunks.append(
+            (
+                str(catalog_path),
+                str(config_path),
+                venue,
+                st,
+                ed,
+                int(seed),
+                int(rollouts),
+                bool(ood_mode),
+            )
+        )
+
     out_jsonl = Path(out_jsonl)
     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
-    row_count = 0
+    rows_written = 0
     wins = 0
-    total_net = 0
-    with out_jsonl.open("w", encoding="utf-8") as handle:
-        for match_index in range(int(num_matches)):
-            match_venue = master_rng.choice(venues_pool)
-            seat_chars = [master_rng.choice(ALL_CHARACTERS) for _ in range(4)]
-            opp_profs = {
-                seat: master_rng.choices(profile_ids, weights=profile_weights, k=1)[0]
-                for seat in (2, 3, 4)
-            }
-            config = SimConfig(
-                venue=match_venue,
-                seed=int(seed) + match_index,
-                seat_characters=seat_chars,
-                opponent_profiles=opp_profs,
-                rollouts=rollouts,
-            )
-            packet = engine.reset(config)
-            trajectory: List[Tuple[JevStatePacket, Dict[str, object]]] = []
-            steps = 0
-            final_info: Dict[str, object] = {}
-            while not engine.rt.done and steps < 60:
-                snapshot = packet
-                action = engine._heuristic_action()
-                trajectory.append((snapshot, action))
-                packet, done, info = engine.step(action)
-                if done:
-                    final_info = info
-                steps += 1
+    total_net = 0.0
 
-            if not trajectory or not final_info:
-                continue
+    with out_jsonl.open("w", encoding="utf-8", buffering=1024 * 1024) as fh:
+        if n_workers == 1:
+            for ch in chunks:
+                lines, w, net = _worker_chunk(ch)
+                if lines:
+                    fh.write("\n".join(lines) + "\n")
+                    rows_written += len(lines)
+                wins += w
+                total_net += net
+        else:
+            with ProcessPoolExecutor(max_workers=n_workers) as ex:
+                for lines, w, net in ex.map(_worker_chunk, chunks):
+                    if lines:
+                        fh.write("\n".join(lines) + "\n")
+                        rows_written += len(lines)
+                    wins += w
+                    total_net += net
 
-            net = int(final_info.get("self_net", 0) or 0)
-            true_val = int(final_info.get("true_value", 0) or 0)
-            opp_top = int(engine.rt.final_top or 0)
-            snipe_happened = any(ev.event_type == "snipe_rush" for ev in engine.rt.events)
-            if int(final_info.get("winner_seat", 0) or 0) == 1:
-                wins += 1
-            total_net += net
-
-            emit_list = trajectory if step_level else [trajectory[-1]]
-            for step_idx, (snap, act) in enumerate(emit_list):
-                rmin = snap.ref_min or 0
-                rmax = snap.ref_max or 0
-                score_b = bucketize(true_val, rmin, rmax)
-                choice_b = bucketize(opp_top, rmin, rmax)
-                noul_pos = 1.0 if net > 0 else 0.0
-                labels = {
-                    "score_bucket": score_b,
-                    "choice_bucket": choice_b,
-                    "noul_pos_prob": noul_pos,
-                    "opp_snipe_prob": 1.0 if snipe_happened else 0.0,
-                    "true_value": true_val,
-                    "opp_final_top": opp_top,
-                    "self_net": net,
-                }
-                row = {
-                    "match_index": match_index,
-                    "step_index": step_idx,
-                    "seed": config.seed,
-                    "snapshot": snap.model_dump(),
-                    "action": act,
-                    "final_info": final_info,
-                    "labels": labels,
-                }
-                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
-                row_count += 1
     return {
-        "matches": int(num_matches),
-        "rows": row_count,
+        "matches": num_matches,
+        "rows": rows_written,
         "wins": wins,
-        "mean_self_net": round(total_net / max(1, int(num_matches)), 1),
+        "mean_self_net": round(total_net / max(1, num_matches), 1),
+        "ood_mode": ood_mode,
+        "workers": n_workers,
         "out": str(out_jsonl),
     }
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="ZZZ self-play simulator")
-    parser.add_argument("--matches", type=int, default=10)
-    parser.add_argument("--out", type=Path, default=Path("tests/scratch_sim.jsonl"))
-    parser.add_argument("--venue", default="fuhao")
-    parser.add_argument("--seed", type=int, default=7)
-    parser.add_argument("--rollouts", type=int, default=4)
-    parser.add_argument("--priors", type=Path, default=None)
-    parser.add_argument("--step-level", action="store_true")
-    args = parser.parse_args(argv)
-    summary = run_batch(
-        args.matches,
-        args.out,
+# ---------------------------------------------------------------------------
+# Backwards compatibility: tests and downstream tooling still import the legacy
+# JevStatePacket engine (``SimConfig`` / ``SimMatchEngine``) from this module.
+# The v5 fast simulator above is the canonical CLI entry point; the legacy
+# implementation now lives in ``research/sim_selfplay_legacy.py``.
+# ---------------------------------------------------------------------------
+if __package__ in (None, ""):
+    from sim_selfplay_legacy import (
+        ALL_CHARACTERS,
+        CLUE_DIMS,
+        PROFILE_FACTORS,
+        SimConfig,
+        SimMatchEngine,
+        default_candidates,
+        load_calibrated_priors,
+        run_batch,
+    )
+else:
+    from .sim_selfplay_legacy import (
+        ALL_CHARACTERS,
+        CLUE_DIMS,
+        PROFILE_FACTORS,
+        SimConfig,
+        SimMatchEngine,
+        default_candidates,
+        load_calibrated_priors,
+        run_batch,
+    )
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="ZZZ Auction Self-Play Simulator v2 (Fast Multiprocess)"
+    )
+    ap.add_argument(
+        "--catalog",
+        type=Path,
+        default=DEFAULT_CATALOG_PATH,
+        help="JSONL collectible catalog (default: data/bidking_collectibles.json)",
+    )
+    ap.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_CONFIG_PATH,
+        help="Simulator config (default: research/sim_config.json)",
+    )
+    ap.add_argument(
+        "--out",
+        type=Path,
+        default=DEFAULT_OUT_PATH,
+        help="Output JSONL path (default: research/sim_selfplay_out.jsonl)",
+    )
+    ap.add_argument("--matches", type=int, default=200)
+    ap.add_argument(
+        "--venue", default="all", choices=["all", "dazhong", "xingui", "fuhao"]
+    )
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--rollouts", type=int, default=4)
+    ap.add_argument("--ood", action="store_true")
+    ap.add_argument("--workers", type=int, default=0, help="0 = auto detect CPU cores")
+    args = ap.parse_args()
+    summary = generate_dataset(
+        catalog_path=args.catalog,
+        config_path=args.config,
+        out_jsonl=args.out,
+        num_matches=args.matches,
         venue=args.venue,
         seed=args.seed,
         rollouts=args.rollouts,
-        priors_path=args.priors,
-        step_level=args.step_level,
+        ood_mode=args.ood,
+        workers=args.workers,
     )
     print(json.dumps(summary, ensure_ascii=False))
     return 0

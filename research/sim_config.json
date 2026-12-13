@@ -1,0 +1,70 @@
+{
+  "schema_version": 2,
+  "description": "Externalized anti-bias simulator config calibrated from 20 1080p video matches + 16 real settlements.jsonl matches.",
+  "board": {
+    "rows": 10,
+    "cols": 12,
+    "min_cells": 96,
+    "max_cells": 118,
+    "min_items": 20,
+    "max_items": 36
+  },
+  "venues": {
+    "dazhong": {
+      "entry_fee": 0,
+      "recommended_capital": 600000,
+      "clue_buy_cost": 1000,
+      "auction_start_by_star": {"1": 500, "2": 600, "3": 700, "4": 800, "5": 900, "6": 1000},
+      "early_bid_costs": {"2": 30000, "3": 20000, "4": 10000},
+      "final_min_bid": 80000,
+      "positive_steps": [20000, 100000],
+      "opp_overpay_range": [0.75, 1.15]
+    },
+    "xingui": {
+      "entry_fee": 50000,
+      "recommended_capital": 4000000,
+      "clue_buy_cost": 3000,
+      "auction_start_by_star": {"1": 1000, "2": 1400, "3": 1800, "4": 2200, "5": 2600, "6": 3000},
+      "early_bid_costs": {"2": 150000, "3": 100000, "4": 50000},
+      "final_min_bid": 250000,
+      "positive_steps": [250000, 1000000],
+      "opp_overpay_range": [0.60, 1.15]
+    },
+    "fuhao": {
+      "entry_fee": 100000,
+      "recommended_capital": 8000000,
+      "clue_buy_cost": 6000,
+      "auction_start_by_star": {"1": 1000, "2": 2000, "3": 3000, "4": 4000, "5": 5000, "6": 6000},
+      "early_bid_costs": {"2": 300000, "3": 200000, "4": 100000},
+      "final_min_bid": 600000,
+      "positive_steps": [500000, 2000000],
+      "opp_overpay_range": [0.85, 1.38]
+    }
+  },
+  "star_weights": {
+    "public": {"1": 0.14, "2": 0.08, "3": 0.42, "4": 0.26, "5": 0.10, "6": 0.00},
+    "buy_default": {"1": 0.06, "2": 0.14, "3": 0.28, "4": 0.28, "5": 0.18, "6": 0.06},
+    "buy_wanzhou": {"4": 0.46, "5": 0.38, "6": 0.16},
+    "auction_r1_r3": {"1": 0.04, "2": 0.15, "3": 0.30, "4": 0.29, "5": 0.16, "6": 0.06},
+    "auction_r4": {"1": 0.03, "2": 0.09, "3": 0.26, "4": 0.26, "5": 0.25, "6": 0.11},
+    "snipe_hidden": {"2": 0.22, "3": 0.26, "4": 0.22, "5": 0.20, "6": 0.10}
+  },
+  "opponent_profiles_id": {
+    "aggressive": {"clue_steps_max": 4, "final_mult": 1.18, "snipe_p": 0.24, "buy_p": 0.85, "weight": 0.28},
+    "balanced": {"clue_steps_max": 3, "final_mult": 0.96, "snipe_p": 0.12, "buy_p": 0.72, "weight": 0.34},
+    "conservative": {"clue_steps_max": 2, "final_mult": 0.76, "snipe_p": 0.04, "buy_p": 0.55, "weight": 0.18},
+    "sniper": {"clue_steps_max": 3, "final_mult": 1.05, "snipe_p": 0.38, "buy_p": 0.65, "weight": 0.20}
+  },
+  "opponent_profiles_ood": {
+    "hyper_aggressive": {"clue_steps_max": 6, "final_mult": 1.32, "snipe_p": 0.32, "buy_p": 0.92, "weight": 0.35},
+    "dividend_camper": {"clue_steps_max": 2, "final_mult": 0.65, "snipe_p": 0.03, "buy_p": 0.50, "weight": 0.30},
+    "rush_sniper": {"clue_steps_max": 4, "final_mult": 1.12, "snipe_p": 0.52, "buy_p": 0.78, "weight": 0.35}
+  },
+  "rollout_policy_pool": ["balanced", "conservative", "dividend_hunter", "aggressive"],
+  "domain_randomization": {
+    "enabled": true,
+    "final_mult_jitter": 0.15,
+    "snipe_p_jitter": 0.08,
+    "star_weight_dirichlet_noise": 0.12
+  }
+}

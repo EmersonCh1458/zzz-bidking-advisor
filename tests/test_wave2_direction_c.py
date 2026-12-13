@@ -252,6 +252,32 @@ class DynamicOpponentPosteriorTests(unittest.TestCase):
         self.assertAlmostEqual(sum(sniper.values()), 1.0, places=6)
         self.assertEqual(max(sniper, key=sniper.get), STYLE_SNIPER)
 
+    def test_evidence_only_seat_still_gets_a_posterior(self) -> None:
+        state = _base_final_state().model_copy(
+            update={
+                "behavior": [
+                    PlayerBehaviorSummary(
+                        seat=3,
+                        character_slug="fioni",
+                        spent_est=2_000_000,
+                        clues_won=3,
+                    )
+                ],
+                "events": [
+                    MatchEvent(
+                        seq=1,
+                        round_num=4,
+                        phase="终拍",
+                        seat=3,
+                        event_type="bid_clue",
+                    )
+                ],
+            }
+        )
+        posterior = infer_dynamic_opponent_posteriors(state)[3]
+        self.assertAlmostEqual(sum(posterior.values()), 1.0, places=6)
+        self.assertEqual(max(posterior, key=posterior.get), STYLE_AGGRESSIVE)
+
     def test_aggressive_pressure_moves_boundary_to_dividend(self) -> None:
         prediction = _prediction(total=2_200_000, p25=1_650_000, p75=2_640_000)
         economics = load_venue_economics("xingui")
@@ -308,6 +334,7 @@ class StarTierAndAggregateParsingTests(unittest.TestCase):
         self.assertEqual(total_value.offer_type, "buy")
         self.assertEqual(total_value.reveal_count, 3)
         self.assertIn("total_value", total_value.reveal_dims)
+        self.assertIn("count", total_value.reveal_dims)
         self.assertEqual(total_value.price, 6_000)
 
         avg = parse_clue_structure("查看全部藏品的平均价值")

@@ -310,6 +310,18 @@ def _structured_clue_eig(
                 dims.append("category")
             if any(w in text for w in ("尺寸", "大小", "格数", "占地", "形状")):
                 dims.append("cell_size")
+            if any(
+                w in text for w in ("总价值", "总价", "合计价值", "价值合计", "总金额")
+            ):
+                dims.append("total_value")
+            if any(w in text for w in ("平均", "均价", "AVG")):
+                dims.append("avg_value")
+            if any(w in text for w in ("总占格", "占格总数", "总格数", "占格数总计")):
+                if "cell_size" in dims:
+                    dims.remove("cell_size")
+                dims.append("total_cells")
+            if any(w in text for w in ("总件数", "件数", "数量", "个数", "藏品数")):
+                dims.append("count")
     if not dims:
         return 0.0, []
 
@@ -631,10 +643,13 @@ def advise_clue_buy(
         notes.extend(structured_notes)
         if pool_factor > 1.0:
             notes.append(f"4 回合线索池互斥，早买信息可用轮次系数 ×{pool_factor:.2f}")
+        free_clue_value = 0.0
         if cons.free_clues_total:
-            expected_gain += price * 0.6
+            # Free clues lower the effective cash cost; keep ``expected_gain``
+            # purely outcome-ΔEV and apply the discount to the net comparison.
+            free_clue_value = price * 0.6
             notes.append(f"佩洛伊斯免费线索余量 {cons.free_clues_total}")
-        net = expected_gain - price
+        net = expected_gain + free_clue_value - price
         scored.append(
             {
                 "card_index": offer.card_index,

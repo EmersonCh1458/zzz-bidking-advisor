@@ -959,14 +959,28 @@ def infer_dynamic_opponent_posteriors(
     # P1 is mostly prior; P2/P3/P4 progressively trust the online evidence.
     online_weight = min(1.0, max(0.0, (round_num - 1) / 3.0))
     posteriors: Dict[int, Dict[str, float]] = {}
+    # Prefer seated players, but keep tracking an opponent that only appears in
+    # behavior / event telemetry (e.g. OCR missed the seat row).
+    seat_slugs: Dict[int, Optional[str]] = {}
     for player in state.players or []:
         seat = int(player.seat or 0)
-        if seat <= 1:
+        if seat > 1:
+            seat_slugs.setdefault(seat, player.character_slug)
+    for behavior in state.behavior or []:
+        seat = int(behavior.seat or 0)
+        if seat > 1 and not seat_slugs.get(seat):
+            seat_slugs[seat] = behavior.character_slug
+    for event in state.events or []:
+        if event.is_self:
             continue
+        seat = int(event.seat or 0)
+        if seat > 1 and not seat_slugs.get(seat):
+            seat_slugs[seat] = event.character_slug
+    for seat, slug in seat_slugs.items():
         profile = None
-        if player.character_slug:
+        if slug:
             try:
-                profile = get_character(player.character_slug)
+                profile = get_character(slug)
             except Exception:
                 profile = None
         weights = (

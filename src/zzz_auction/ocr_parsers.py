@@ -243,6 +243,10 @@ def parse_clue_structure(text: str) -> Dict[str, object]:
             dims.append("total_value")
         if re.search(r"平均|均价|AVG", raw, re.IGNORECASE):
             dims.append("avg_value")
+        if count > 0 and (
+            "total_value" in dims or "avg_value" in dims or "total_cells" in dims
+        ):
+            dims.append("count")
         if not dims and scope in ("highest_quality", "random", "specific_quality"):
             dims = ["quality"]
 
