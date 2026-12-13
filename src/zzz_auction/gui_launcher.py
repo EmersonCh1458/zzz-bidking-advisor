@@ -25,7 +25,13 @@ from .cli import (
     _wait_port,
 )
 from .config import build_qr_matrix, hotkey_items, load_config, save_config
-from .issue_export import LOG_BUFFER, SliceMode, export_issue_bundle
+from .issue_export import (
+    LOG_BUFFER,
+    SliceMode,
+    default_settlement_path,
+    export_issue_bundle,
+)
+from .paths import runtime_root
 
 GITHUB_ISSUE_URL = (
     "https://github.com/EmersonCh1458/zzz-bidking-advisor/issues/new"
@@ -62,6 +68,7 @@ class ControlBoxApp:
         self._hotkey_window: Optional[ctk.CTkToplevel] = None
 
         LOG_BUFFER.set_file_logging(bool(self.cfg.get("log_to_file", False)))
+        self._log_storage_paths()
 
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("dark-blue")
@@ -230,6 +237,16 @@ class ControlBoxApp:
             width=120,
             height=26,
         ).pack(side="left")
+        ctk.CTkButton(
+            tools_row,
+            text="📂 打开数据目录",
+            command=self._open_data_dir,
+            fg_color="#252c37",
+            hover_color="#313a48",
+            font=("Microsoft YaHei UI", 11),
+            width=120,
+            height=26,
+        ).pack(side="left", padx=(6, 0))
         ctk.CTkLabel(
             tools_row,
             text="本机直接改键，无需打开浏览器控制台",
@@ -770,14 +787,49 @@ class ControlBoxApp:
         enabled = bool(self.log_var.get())
         LOG_BUFFER.set_file_logging(enabled)
         self._save_flags()
-        LOG_BUFFER.append("LOG", f"磁盘运行日志写入已{'开启' if enabled else '关闭'}")
+        if enabled:
+            path = LOG_BUFFER.log_path()
+            if path is None:
+                LOG_BUFFER.append(
+                    "LOG", "磁盘运行日志开启失败：无法创建 playtest/logs 目录"
+                )
+            else:
+                LOG_BUFFER.append("LOG", f"磁盘运行日志已开启，完整路径: {path}")
+        else:
+            LOG_BUFFER.append("LOG", "磁盘运行日志写入已关闭")
+
+    def _log_storage_paths(self) -> None:
+        """Print the real on-disk targets instead of only a toggle label."""
+        if bool(self.cfg.get("log_to_file", False)):
+            path = LOG_BUFFER.log_path()
+            if path is not None:
+                LOG_BUFFER.append("LOG", f"磁盘运行日志完整路径: {path}")
+        if bool(self.cfg.get("save_settlements", False)):
+            LOG_BUFFER.append(
+                "SETTLE", f"战报保存完整路径: {default_settlement_path()}"
+            )
+
+    def _open_data_dir(self) -> None:
+        target = runtime_root() / "playtest"
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(target))
+        except OSError as exc:
+            LOG_BUFFER.append("LOG", f"打开数据目录失败 {target}: {exc}")
+            messagebox.showerror("打开数据目录失败", f"{target}\n\n{exc}")
 
     def _on_settle_toggled(self) -> None:
         self._save_flags()
-        LOG_BUFFER.append(
-            "SETTLE",
-            f"本地战报保存 (settlements.jsonl) 已{'开启' if self.settle_var.get() else '关闭'}",
-        )
+        enabled = bool(self.settle_var.get())
+        path = default_settlement_path()
+        if enabled:
+            LOG_BUFFER.append(
+                "SETTLE", f"本地战报保存 (settlements.jsonl) 已开启，完整路径: {path}"
+            )
+        else:
+            LOG_BUFFER.append(
+                "SETTLE", f"本地战报保存 (settlements.jsonl) 已关闭；未写入 {path}"
+            )
 
     def _on_lan_toggled(self) -> None:
         self._save_flags()

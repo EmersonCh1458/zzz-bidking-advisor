@@ -1105,7 +1105,7 @@ class VisionContractTests(unittest.TestCase):
                 bid_calls["n"] += 1
                 return "1,000,000" if y0 < 220 else "0"
             if x0 == 1140:
-                return {160: "4P", 231: "我", 302: "2P", 373: "3P"}.get(y0, "")
+                return {175: "4P", 240: "我", 305: "2P", 370: "3P"}.get(y0, "")
             if x0 == 840 and y0 == 450:
                 return "1,000,000"
             if x0 == 895:
@@ -1132,7 +1132,11 @@ class VisionContractTests(unittest.TestCase):
         self.assertEqual(badge_calls["n"], first_badge)
         self.assertEqual(bid_calls["n"], first_bid)
         self.assertEqual(second.rank_bid_values[0], 1_000_000)
-        self.assertTrue(second.rankings[0].is_self)
+        # 1P's panel keeps the amount of the previous leader.  An OCR'd
+        # my_bid equal to the top row must NOT relabel that opponent as 1P.
+        self.assertFalse(second.rankings[0].is_self)
+        self.assertEqual(second.rankings[0].player, "4P")
+        self.assertTrue(second.rankings[0].player_verified)
 
     def test_final_panel_gate_rejects_non_final_screen(self) -> None:
         parser = BoardVisionParser()
@@ -1534,7 +1538,7 @@ class TrajectoryAndSettlementTests(unittest.TestCase):
         self.assertEqual(row["final_prediction"]["expected_total"], 2_500_000)
         self.assertEqual(row["final_advice"], debrief_advice)
 
-    def test_incomplete_debrief_writes_fallback_when_leaving(self) -> None:
+    def test_incomplete_debrief_with_result_writes_immediately(self) -> None:
         engine = self._engine()
         incomplete = self._debrief()
         assert incomplete.debrief is not None
@@ -1545,14 +1549,36 @@ class TrajectoryAndSettlementTests(unittest.TestCase):
                 os.environ, {"ZZZ_SETTLEMENT_LOG": str(path)}, clear=False
             ):
                 engine._publish_snapshot(incomplete, make_prediction(), {})
-                self.assertFalse(path.exists())
+                self.assertTrue(path.exists())
+                # A later board/idle frame must not append a duplicate row.
                 engine._publish_snapshot(MatchState(screen_type="idle"), None, {})
             rows = [
                 json.loads(line)
                 for line in path.read_text(encoding="utf-8").splitlines()
             ]
         self.assertEqual(len(rows), 1)
-        self.assertTrue(rows[0]["error_metrics"]["fallback"])
+        self.assertFalse(rows[0]["ground_truth"]["is_complete"])
+        self.assertIn("1P", rows[0]["ground_truth"]["player_pnls"])
+
+    def test_debrief_with_profit_but_no_pnl_table_still_writes(self) -> None:
+        engine = self._engine()
+        partial = self._debrief()
+        assert partial.debrief is not None
+        partial.debrief.is_complete = False
+        partial.debrief.player_pnls = {}
+        partial.debrief.winner_profit = -91_305
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "settlements.jsonl"
+            with mock.patch.dict(
+                os.environ, {"ZZZ_SETTLEMENT_LOG": str(path)}, clear=False
+            ):
+                engine._publish_snapshot(partial, make_prediction(), {})
+            rows = [
+                json.loads(line)
+                for line in path.read_text(encoding="utf-8").splitlines()
+            ]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["ground_truth"]["winner_profit"], -91_305)
 
     def test_settlement_not_written_without_env(self) -> None:
         engine = self._engine()

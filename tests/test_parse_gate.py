@@ -1,3 +1,4 @@
+import time
 import unittest
 from unittest import mock
 
@@ -131,8 +132,35 @@ class LowConfidenceHoldTests(unittest.TestCase):
         eng._prediction_hold_logged = False
         eng._parse_low_streak = 0
         eng._parse_low_logged = False
+        eng._warmup_since = 0.0
+        eng._warmup_logged = False
         eng.last_prediction = mock.Mock(expected_total=4_000_000.0)
         return eng
+
+    def test_r1_auction_collapse_held_until_recovery(self):
+        eng = self._engine()
+        eng._prediction_context = ("fuhao", 1)
+        eng.last_prediction = mock.Mock(expected_total=1_018_160.0)
+        eng._warmup_since = time.time()
+        state = MatchState(
+            in_auction=True,
+            venue="fuhao",
+            round_num=1,
+            phase="线索拍卖",
+            parse_confidence="high",
+        )
+
+        for collapsed in (270_877.0, 254_600.0):
+            held_pred, held = eng._stabilize_prediction(
+                state, mock.Mock(expected_total=collapsed)
+            )
+            self.assertTrue(held)
+            self.assertIs(held_pred, eng.last_prediction)
+
+        recovered = mock.Mock(expected_total=748_601.0)
+        accepted, held = eng._stabilize_prediction(state, recovered)
+        self.assertFalse(held)
+        self.assertIs(accepted, recovered)
 
     def test_low_confidence_holds_one_frame_then_accepts(self):
         eng = self._engine()

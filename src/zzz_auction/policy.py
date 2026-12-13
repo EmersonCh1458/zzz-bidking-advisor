@@ -958,6 +958,18 @@ def infer_dynamic_opponent_posteriors(
     round_num = max(1, int(state.round_num or 1))
     # P1 is mostly prior; P2/P3/P4 progressively trust the online evidence.
     online_weight = min(1.0, max(0.0, (round_num - 1) / 3.0))
+    if round_num == 1:
+        # R1 auction bidding is already informative: a 10k~20k clue fight is
+        # not "no data".  Let the observed peak lift the online weight early
+        # instead of discarding a strong signal until R2.
+        auction_prices = [
+            int(offer.current_bid or offer.next_bid or offer.price or 0)
+            for offer in state.round_offers or []
+            if str(getattr(offer, "offer_type", "")) == "auction"
+        ]
+        peak = max(auction_prices, default=0)
+        if peak >= 8_000:
+            online_weight = max(online_weight, min(0.35, peak / 40_000.0))
     posteriors: Dict[int, Dict[str, float]] = {}
     # Prefer seated players, but keep tracking an opponent that only appears in
     # behavior / event telemetry (e.g. OCR missed the seat row).

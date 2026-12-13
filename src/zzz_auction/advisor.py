@@ -1135,12 +1135,22 @@ def build_advice(
         snipe_threat_level = max(
             snipe_candidates, key=lambda lvl: THREAT_RANK.get(lvl, 1)
         )
+        already_sniped = any(
+            str(getattr(event, "event_type", "")) == "snipe_rush"
+            and bool(getattr(event, "is_self", False))
+            and int(getattr(event, "round_num", 0) or 0) == int(state.round_num)
+            for event in state.events or []
+        ) or any(
+            int(getattr(row, "seat", 0) or 0) == 1
+            and int(state.round_num) in (getattr(row, "sniped_rounds", []) or [])
+            for row in state.behavior or []
+        )
         decision = should_snipe(
             state.round_num,
             econ,
             prediction.p50 * 0.25,
             snipe_threat_level,
-            already_sniped=False,
+            already_sniped=already_sniped,
             outline_risk=outline_risk,
         )
         snipe = {

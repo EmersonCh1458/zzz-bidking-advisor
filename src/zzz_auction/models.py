@@ -133,6 +133,12 @@ class ClueOffer(BaseModel):
     price: int = 0
     current_bid: int = 0
     high_bid: int = 0
+    # Button strip price: the next minimum raise, NEVER the current bid.
+    next_bid: int = 0
+    # Seats whose small badges remain to the right of the current price.
+    prev_bidder_seats: List[int] = Field(default_factory=list)
+    # How many times the per-card BID countdown was reset by a raise.
+    timer_resets: int = 0
     leader: Optional[str] = None
     locked: bool = False
     timer_sec: Optional[float] = None
@@ -255,6 +261,12 @@ class MatchState(BaseModel):
     round_num: int = 0
     phase: str = ""
     venue: str = "fuhao"  # dazhong, xingui, fuhao
+    # 1P information head: readiness checks, response latency and balance.
+    seat_ready: List[bool] = Field(default_factory=lambda: [False, False, False, False])
+    seat_ready_elapsed_sec: List[Optional[float]] = Field(
+        default_factory=lambda: [None, None, None, None]
+    )
+    player_balance: Optional[int] = None
     players: List[PlayerSlot] = Field(default_factory=list)
     sunk_cost: int = 0
     round_offers: List[ClueOffer] = Field(default_factory=list)

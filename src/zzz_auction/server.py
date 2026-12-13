@@ -31,6 +31,7 @@ from .issue_export import LOG_BUFFER, default_settlement_path
 from .models import (
     CATEGORY_NAMES,
     LABEL_TO_QUALITY,
+    DebriefGroundTruth,
     MatchState,
     PredictionResult,
     QUALITY_LABELS,
@@ -66,6 +67,8 @@ class AppEngine:
         self._prediction_context: tuple = ("", 0)
         self._prediction_hold_streak: int = 0
         self._prediction_hold_logged: bool = False
+        self._warmup_since: float = 0.0
+        self._warmup_logged: bool = False
         self._parse_low_streak: int = 0
         self._parse_low_logged: bool = False
         self._match_warning_keys: set[str] = set()
@@ -104,6 +107,8 @@ class AppEngine:
             self._run_id = os.environ.get("ZZZ_PLAYTEST_RUN_ID", "")
         self._settlement_recorded = False
         self._pending_settlement_row: Optional[dict] = None
+        self._pending_settlement_match_id: Optional[str] = ""
+        self._settlement_skip_logged_for: str = ""
         self._match_seq = 0
         self._saw_matching_confirm = False
 
@@ -278,6 +283,15 @@ class AppEngine:
                     tracker.begin_new_match(keep_pending=True)
             if state.screen_type != "matching_confirm":
                 self._saw_matching_confirm = False
+            if self._last_debrief_state is not None and not self._settlement_recorded:
+                # The debrief may stay latched until the next match starts;
+                # flush it before the new match resets the cached state.
+                self._write_settlement(
+                    self._last_debrief_state,
+                    self._final_prediction,
+                    self._final_advice,
+                    fallback=True,
+                )
             self._match_id = self._new_match_id()
             self._match_trajectory.clear()
             self._trajectory_signature = ""
@@ -285,7 +299,11 @@ class AppEngine:
             self._last_debrief_state = None
             self._final_prediction = None
             self._final_advice = None
+            self.last_prediction = None
+            self._pred_signature = None
             self._settlement_recorded = False
+            self._warmup_since = 0.0
+            self._warmup_logged = False
         if state.screen_type in ("matching_confirm", "debrief") or state.in_auction:
             board = [
                 (
@@ -373,6 +391,28 @@ class AppEngine:
         self._last_screen_type = state.screen_type
         self._last_round = state.round_num
 
+    @staticmethod
+    def _debrief_has_result(gt: Optional[DebriefGroundTruth]) -> bool:
+        """True once the debrief carries real settlement PnL.
+
+        ``is_complete`` is stricter than the HUD: the live OCR can keep the
+        quality grid incomplete while the profit column is already final.
+        Writing only on ``is_complete`` is what silently dropped whole live
+        sessions, so a parsed PnL table is enough to persist the row.
+        """
+        return bool(
+            gt is not None
+            and (
+                gt.is_complete
+                or bool(gt.player_pnls)
+                # The HUD paints the winner's signed profit as soon as that one
+                # column stabilises, even while the quality grid is still
+                # incomplete.  That is already a usable settlement row.
+                or int(gt.winner_profit or 0) != 0
+                or (int(gt.box_value or 0) > 0 and int(gt.winner_cost or 0) > 0)
+            )
+        )
+
     def _write_settlement(
         self,
         state: MatchState,
@@ -383,17 +423,23 @@ class AppEngine:
         if self._settlement_recorded or not self._match_id:
             return False
         gt = state.debrief or self._last_debrief_gt
-        if gt is None:
+        if not self._debrief_has_result(gt):
             return False
         target_state = state
         if state.debrief is None:
             target_state = state.model_copy(update={"debrief": gt})
+        if target_state.debrief is None:
+            return False
         record_pred = self._final_prediction or pred
         # Once the debrief is in hand, rebuild the advice from the settled
         # state: the row must record what the HUD says at settlement, not the
         # stale raise/hold instruction captured during the final auction.
         if state.debrief is not None:
-            record_advice = self._build_advice(state, record_pred)
+            try:
+                record_advice = self._build_advice(state, record_pred)
+            except Exception as exc:  # never lose the row to a HUD-side error
+                LOG_BUFFER.append("SETTLE", f"重建结算建议失败，沿用最终建议: {exc}")
+                record_advice = self._final_advice or advice
         else:
             record_advice = self._final_advice or advice
         row = build_settlement_record(
@@ -405,23 +451,40 @@ class AppEngine:
             run_id=self._run_id,
             fallback=fallback,
         )
-        if record_settlement(None, row):
-            self._settlement_recorded = True
-            self._pending_settlement_row = None
-            LOG_BUFFER.append("SETTLE", f"已写入战报 (match_id={self._match_id})")
-            return True
+        target = default_settlement_path()
+        env_enabled = bool(str(os.environ.get("ZZZ_SETTLEMENT_LOG", "")).strip())
         cfg = load_config()
-        if cfg.get("save_settlements", False) and record_settlement(
-            default_settlement_path(), row
-        ):
+        save_enabled = bool(cfg.get("save_settlements", False))
+        if not env_enabled and not save_enabled:
+            # Keep the row so toggling the switch back on during this debrief
+            # can still persist it, and say exactly why nothing was written.
+            self._pending_settlement_row = row
+            self._pending_settlement_match_id = self._match_id
+            if self._settlement_skip_logged_for != self._match_id:
+                self._settlement_skip_logged_for = self._match_id
+                LOG_BUFFER.append(
+                    "SETTLE",
+                    "结算已识别，但“保存战报”未开启，未写入 "
+                    f"{target}；开启后本局结算结束前会自动补写",
+                )
+            return False
+        write_path: Optional[Path] = None if env_enabled else target
+        try:
+            written = record_settlement(write_path, row)
+        except Exception as exc:
+            LOG_BUFFER.append("SETTLE", f"写入战报失败 {target}: {exc}")
+            written = False
+        if written:
             self._settlement_recorded = True
             self._pending_settlement_row = None
+            self._pending_settlement_match_id = None
             LOG_BUFFER.append(
-                "SETTLE",
-                f"已写入战报 {default_settlement_path().name} (match_id={self._match_id})",
+                "SETTLE", f"已写入战报 {target} (match_id={self._match_id})"
             )
             return True
         self._pending_settlement_row = row
+        self._pending_settlement_match_id = self._match_id
+        LOG_BUFFER.append("SETTLE", f"写入战报未成功，已暂存待重试: {target}")
         return False
 
     def _predict(self, state: MatchState) -> PredictionResult:
@@ -432,9 +495,31 @@ class AppEngine:
         row = self._pending_settlement_row
         if row is None or self._settlement_recorded:
             return
-        if record_settlement(None, row):
+        if self._pending_settlement_match_id not in ("", self._match_id):
+            # Never write a previous match's row into the current match slot.
+            self._pending_settlement_row = None
+            self._pending_settlement_match_id = None
+            return
+        cfg = load_config()
+        target = (
+            default_settlement_path() if cfg.get("save_settlements", False) else None
+        )
+        if target is None and not str(os.environ.get("ZZZ_SETTLEMENT_LOG", "")).strip():
+            return
+        try:
+            written = record_settlement(target, row)
+        except Exception as exc:
+            LOG_BUFFER.append("SETTLE", f"补写战报失败 {target}: {exc}")
+            return
+        if written:
             self._settlement_recorded = True
             self._pending_settlement_row = None
+            self._pending_settlement_match_id = None
+            LOG_BUFFER.append(
+                "SETTLE",
+                f"已补写战报 {target or default_settlement_path()} "
+                f"(match_id={self._match_id})",
+            )
 
     def _publish_snapshot(
         self,
@@ -453,11 +538,11 @@ class AppEngine:
         # previous match's trajectory.
         self._retry_pending_settlement()
         if (
-            self._last_screen_type == "debrief"
-            and state.screen_type != "debrief"
+            self._last_debrief_state is not None
+            and state.debrief is None
             and not self._settlement_recorded
         ):
-            fallback_state = self._last_debrief_state or state
+            fallback_state = self._last_debrief_state
             self._write_settlement(
                 fallback_state,
                 self._final_prediction or pred,
@@ -470,10 +555,13 @@ class AppEngine:
         if state.in_auction and self._is_final_phase(state) and pred is not None:
             self._final_prediction = pred
             self._final_advice = advice
-        if state.screen_type == "debrief" and state.debrief is not None:
+        if state.debrief is not None:
             self._last_debrief_gt = state.debrief
             self._last_debrief_state = state.model_copy(deep=True)
-            if state.debrief.is_complete and not self._settlement_recorded:
+            if (
+                self._debrief_has_result(state.debrief)
+                and not self._settlement_recorded
+            ):
                 self._write_settlement(state, pred, advice, fallback=False)
 
         with self._snapshot_lock:
@@ -569,6 +657,35 @@ class AppEngine:
             return prediction, False
 
         previous = self.last_prediction
+        r1_early = int(state.round_num or 0) == 1 and state.phase in (
+            "线索购买",
+            "抢拍阶段",
+            "公共线索",
+            "线索拍卖",
+        )
+        warmup = (
+            r1_early
+            and self._warmup_since > 0.0
+            and (time.time() - self._warmup_since) <= 25.0
+        )
+        if r1_early:
+            if self._warmup_since <= 0.0:
+                self._warmup_since = time.time()
+                self._warmup_logged = False
+        elif int(state.round_num or 0) != 1 or state.phase in ("最终拍卖", "结算"):
+            self._warmup_since = 0.0
+        if warmup and previous is not None:
+            if prediction.expected_total >= previous.expected_total * 0.65:
+                self._warmup_since = 0.0
+            else:
+                if not self._warmup_logged:
+                    self._warmup_logged = True
+                    LOG_BUFFER.append(
+                        "PREDICT",
+                        "R1 购买页首帧盘面未读全（估值过渡帧），"
+                        f"暂保持上一帧 E[V]={previous.expected_total:,.0f}",
+                    )
+                return previous, True
         if state.parse_confidence == "low":
             # A low-confidence parse must not poison the live estimate with a
             # single bad frame. Hold the previous result for one capture, then

@@ -51,6 +51,7 @@ class BehaviorAccountant:
     auction_card_leaders: Dict[int, Tuple[int, int]] = field(default_factory=dict)
     auction_round_participants: Set[int] = field(default_factory=set)
     sniped_recorded: Set[Tuple[int, int]] = field(default_factory=set)
+    vivian_counted: Set[Tuple[int, int, Optional[int]]] = field(default_factory=set)
 
     def reset(self) -> None:
         self.events = []
@@ -64,6 +65,7 @@ class BehaviorAccountant:
         self.auction_card_leaders = {}
         self.auction_round_participants = set()
         self.sniped_recorded = set()
+        self.vivian_counted = set()
 
     def _summary(
         self, seat: int, character_slug: Optional[str]
@@ -135,10 +137,19 @@ class BehaviorAccountant:
             row.skill_counter["auction_win_bonus_full_items"] = (
                 row.skill_counter.get("auction_win_bonus_full_items", 0) + 2
             )
-        if int(round_num or 0) in (2, 3) and slug == "vivian":
-            row.skill_counter["clues_stolen"] = (
-                row.skill_counter.get("clues_stolen", 0) + 1
-            )
+        if (
+            int(round_num or 0) in (2, 3)
+            and slug == "vivian"
+            and event_type in ("buy_clue", "snipe_rush")
+        ):
+            # A clue is stolen once.  The auction-settlement sweep used to
+            # re-emit buy_clue for every leader, inflating this counter.
+            key = (int(round_num), int(seat), card_index)
+            if key not in self.vivian_counted:
+                self.vivian_counted.add(key)
+                row.skill_counter["clues_stolen"] = (
+                    row.skill_counter.get("clues_stolen", 0) + 1
+                )
         return event
 
     def observe(
@@ -162,20 +173,24 @@ class BehaviorAccountant:
         new_events: List[MatchEvent] = []
 
         if self.last_phase == "线索拍卖" and phase != "线索拍卖":
-            for card_idx, (seat, bid) in list(self.auction_card_leaders.items()):
-                if seat in (2, 3, 4) and bid > 0:
-                    new_events.append(
-                        self._emit(
-                            round_num=self.last_round or round_num,
-                            phase="线索拍卖",
-                            seat=seat,
-                            character_slug=chars[seat - 1],
-                            event_type="buy_clue",
-                            card_index=card_idx,
-                            cost_delta=bid,
-                            target_bid=bid,
-                        )
+            # Green-check purchases are normally emitted inside the auction
+            # window.  If the 4s redraw hid the badge, settle the last
+            # surviving leader once at phase exit as a fallback.
+            for card_index, (leader, bid_amt) in list(
+                self.auction_card_leaders.items()
+            ):
+                buyer = leader or 1
+                new_events.append(
+                    self._emit(
+                        round_num=self.last_round or round_num,
+                        phase="线索拍卖",
+                        seat=buyer,
+                        character_slug=chars[buyer - 1],
+                        event_type="buy_clue",
+                        card_index=card_index,
+                        cost_delta=0 if buyer == 1 else int(bid_amt or 0),
                     )
+                )
             for seat in (2, 3, 4):
                 if seat not in self.auction_round_participants:
                     new_events.append(
@@ -209,6 +224,16 @@ class BehaviorAccountant:
             elif phase == "线索拍卖":
                 event_type = "bid_clue"
             card_index = self._card_for_amount(offers, delta)
+            final_target = None
+            if event_type == "final_bid" and final_bid_state is not None:
+                final_target = next(
+                    (
+                        int(row.bid)
+                        for row in final_bid_state.rankings or []
+                        if row.is_self and int(row.bid or 0) > 0
+                    ),
+                    None,
+                )
             new_events.append(
                 self._emit(
                     round_num=round_num,
@@ -218,7 +243,7 @@ class BehaviorAccountant:
                     event_type=event_type,
                     card_index=card_index,
                     cost_delta=delta,
-                    target_bid=sunk if event_type == "final_bid" else None,
+                    target_bid=final_target,
                 )
             )
             if event_type == "snipe_rush" and round_num > 0:
@@ -230,7 +255,7 @@ class BehaviorAccountant:
         if (
             snipe_seat is not None
             and round_num >= 2
-            and phase in ("线索购买", "抢拍阶段")
+            and phase in ("线索购买", "抢拍阶段", "公共线索", "最终拍卖", "出价阶段")
         ):
             seat = max(1, min(4, int(snipe_seat)))
             snipe_key = (int(round_num), seat)
@@ -260,8 +285,9 @@ class BehaviorAccountant:
             leader = offer.current_bidder_seat
             if leader is not None and 1 <= leader <= 4:
                 if phase == "线索拍卖":
-                    bid_amt = int(offer.current_bid or offer.high_bid or offer.price or 0)
-                    self.auction_card_leaders[offer.card_index] = (leader, bid_amt)
+                    bid_amt = int(offer.current_bid or 0)
+                    if bid_amt > 0:
+                        self.auction_card_leaders[offer.card_index] = (leader, bid_amt)
                     self.auction_round_participants.add(leader)
                 changed_leader = prev.get("leader") != leader
                 new_bid = offer.current_bid and offer.current_bid != prev.get("bid")
@@ -318,9 +344,9 @@ class BehaviorAccountant:
 
         if final_bid_state is not None:
             for row in final_bid_state.rankings or []:
-                if not row.player_verified or row.is_self or int(row.bid or 0) <= 0:
+                if not row.player_verified or int(row.bid or 0) <= 0:
                     continue
-                match = re.search(r"([2-4])\s*P", str(row.player or ""), re.IGNORECASE)
+                match = re.search(r"([1-4])\s*P", str(row.player or ""), re.IGNORECASE)
                 if not match:
                     continue
                 seat = int(match.group(1))
