@@ -261,7 +261,7 @@ def _client_version() -> str:
 
         return version("zzz-bidking-advisor")
     except Exception:
-        return "0.5.0-alpha.1"
+        return "0.5.1"
 
 
 def _iter_settlement_rows(
