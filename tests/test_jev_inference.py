@@ -6,7 +6,19 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from zzz_auction.advisor import advise_final_bid
+import numpy as np
+
+from zzz_auction.advisor import (
+    advise_clue_auction,
+    advise_clue_buy,
+    advise_final_bid,
+)
+from zzz_auction.jev_features import (
+    CHARS,
+    PHASES,
+    SCOPES,
+    encode_snapshot,
+)
 from zzz_auction.jev_inference import (
     AMBIGUOUS_HIGH,
     AMBIGUOUS_LOW,
@@ -16,6 +28,7 @@ from zzz_auction.jev_inference import (
 )
 from zzz_auction.models import (
     AggregateClues,
+    ClueOffer,
     FinalBidState,
     MatchState,
     PlayerBehaviorSummary,
@@ -201,6 +214,187 @@ class SystemRoutingTest(unittest.TestCase):
             advice = advise_final_bid(_state(), _prediction())
         self.assertEqual(advice["decision_route"], "S2")
         self.assertIsNone(advice["system1"])
+
+
+class FeatureContractTest(unittest.TestCase):
+    def test_vocabularies_match_v3_training(self) -> None:
+        self.assertEqual(
+            PHASES,
+            ("线索购买", "公共线索", "线索拍卖", "抢拍阶段", "最终拍卖", "结算"),
+        )
+        self.assertEqual(
+            CHARS,
+            (
+                "miyabi",
+                "lemier",
+                "vivian",
+                "fioni",
+                "kafka",
+                "wanzhou",
+                "yeshunguang",
+                "nangongyu",
+                "ellen",
+                "nicole",
+                "pelios",
+                "severian",
+            ),
+        )
+        self.assertEqual(
+            SCOPES,
+            (
+                "highest_quality",
+                "highest_value",
+                "max_cells",
+                "random",
+                "specific_quality",
+                "specific_category",
+                "specific_size",
+                "all_items",
+                "unknown",
+            ),
+        )
+
+    def test_legacy_phase_maps_to_final_auction(self) -> None:
+        state_vec, query_vecs = encode_snapshot(
+            {"phase": "出价阶段", "clue_offers": []}
+        )
+        self.assertEqual(state_vec.shape, (1, 1, 64))
+        self.assertEqual(query_vecs.shape, (1, 3, 16))
+        self.assertEqual(state_vec.dtype, np.float32)
+        self.assertEqual(query_vecs.dtype, np.float32)
+        phase_bits = state_vec[0, 0, 4:10]
+        self.assertEqual(float(phase_bits[4]), 1.0)
+        self.assertEqual(float(phase_bits.sum()), 1.0)
+
+    def test_legacy_character_aliases_hit_canonical_slots(self) -> None:
+        state_vec, _ = encode_snapshot(
+            {
+                "seat_characters": ["pelloy", "seve", "perois", "ju_fufu"],
+                "clue_offers": [],
+            }
+        )
+        seat_block = state_vec[0, 0, 24:44]
+        # Character id sits at the first dimension of each 5-dim seat block.
+        self.assertAlmostEqual(float(seat_block[0]), (10 + 1) / 12.0, places=6)
+        self.assertAlmostEqual(float(seat_block[5]), (11 + 1) / 12.0, places=6)
+        self.assertAlmostEqual(float(seat_block[10]), (10 + 1) / 12.0, places=6)
+        self.assertAlmostEqual(float(seat_block[15]), (11 + 1) / 12.0, places=6)
+
+    def test_query_flags_and_aggregate_scope(self) -> None:
+        _, query_vecs = encode_snapshot(
+            {
+                "clue_offers": [
+                    {
+                        "card_index": 1,
+                        "offer_type": "buy",
+                        "quality": 3,
+                        "reveal_count": 3,
+                        "reveal_dims": ["count", "total_value"],
+                        "target_scope": "highest_quality",
+                    },
+                    {
+                        "card_index": 2,
+                        "offer_type": "auction",
+                        "quality": 6,
+                        "reveal_count": 1,
+                        "reveal_dims": ["quality"],
+                        "target_scope": "max_cells",
+                    },
+                ]
+            }
+        )
+        q = query_vecs[0]
+        self.assertAlmostEqual(float(q[0, 3]), 3 / 6.0, places=6)
+        self.assertAlmostEqual(float(q[0, 7]), 3 / 6.0, places=6)
+        self.assertEqual(float(q[0, 14]), 1.0)
+        self.assertEqual(float(q[0, 15]), 1.0)
+        self.assertAlmostEqual(float(q[0, 8]), (0 + 1) / 9.0, places=6)
+
+        self.assertAlmostEqual(float(q[1, 3]), 6 / 6.0, places=6)
+        self.assertAlmostEqual(float(q[1, 7]), 1 / 6.0, places=6)
+        # "quality" alone is a per-item reveal, not an aggregate card.
+        self.assertEqual(float(q[1, 14]), 0.0)
+        self.assertEqual(float(q[1, 15]), 1.0)
+        self.assertAlmostEqual(float(q[1, 8]), (2 + 1) / 9.0, places=6)
+
+    def test_state_dims_54_to_64_stay_zero(self) -> None:
+        state = MatchState(
+            venue="fuhao",
+            round_num=5,
+            phase="最终拍卖",
+            clues=AggregateClues(ref_min=1_000_000, ref_max=5_000_000),
+            sunk_cost=900_000,
+        )
+        state_vec, _ = encode_snapshot(state.to_jev_packet())
+        self.assertTrue(np.all(state_vec[0, 0, 54:64] == 0.0))
+
+
+class ClueBiasRemovalTest(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_engine()
+
+    def tearDown(self) -> None:
+        reset_engine()
+
+    def _clue_state(self) -> MatchState:
+        return MatchState(
+            venue="fuhao",
+            round_num=4,
+            phase="线索拍卖",
+            parse_confidence="high",
+            clues=AggregateClues(ref_min=1_000_000, ref_max=5_000_000),
+        )
+
+    def test_clue_buy_ignores_system1_card_signal(self) -> None:
+        state = self._clue_state()
+        offers = [
+            ClueOffer(card_index=1, offer_type="buy", quality=4, price=20_000),
+            ClueOffer(card_index=2, offer_type="buy", quality=2, price=8_000),
+        ]
+        prediction = _prediction()
+        with patch(
+            "zzz_auction.jev_inference.predict_snapshot", return_value=_fake_s1()
+        ):
+            s1 = advise_clue_buy(state, prediction, offers)
+        with patch("zzz_auction.jev_inference.predict_snapshot", return_value=None):
+            s2 = advise_clue_buy(state, prediction, offers)
+        self.assertEqual(s1["decision_route"], "S1")
+        self.assertEqual(s2["decision_route"], "S2")
+        s1_nets = [row["net_gain"] for row in s1["offers"]]
+        s2_nets = [row["net_gain"] for row in s2["offers"]]
+        self.assertEqual(s1_nets, s2_nets)
+
+    def test_clue_auction_ignores_system1_card_signal(self) -> None:
+        state = self._clue_state()
+        offer = ClueOffer(
+            card_index=1,
+            offer_type="auction",
+            quality=4,
+            price=30_000,
+            current_bid=30_000,
+            high_bid=30_000,
+        )
+        prediction = _prediction()
+        with patch(
+            "zzz_auction.jev_inference.predict_snapshot", return_value=_fake_s1()
+        ):
+            s1 = advise_clue_auction(state, prediction, offer)
+        with patch("zzz_auction.jev_inference.predict_snapshot", return_value=None):
+            s2 = advise_clue_auction(state, prediction, offer)
+        self.assertEqual(s1["decision_route"], "S1")
+        self.assertEqual(s2["decision_route"], "S2")
+        self.assertEqual(s1["max_wtp"], s2["max_wtp"])
+        self.assertEqual(s1["action"], s2["action"])
+
+    def test_final_bid_preserves_system2_objective_valuation(self) -> None:
+        with patch(
+            "zzz_auction.jev_inference.predict_snapshot", return_value=_fake_s1()
+        ):
+            s1 = advise_final_bid(_state(), _prediction())
+        with patch("zzz_auction.jev_inference.predict_snapshot", return_value=None):
+            s2 = advise_final_bid(_state(), _prediction())
+        self.assertEqual(s1["decision_route"], "S1")
+        self.assertEqual(s1["expected_value"], s2["expected_value"])
 
 
 if __name__ == "__main__":

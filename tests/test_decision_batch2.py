@@ -10,6 +10,7 @@ import numpy as np
 from zzz_auction.advisor import advise_clue_auction, advise_clue_buy
 from zzz_auction.behavior import BehaviorAccountant
 from zzz_auction.models import (
+    BoardItem,
     ClueOffer,
     MatchState,
     PlayerSlot,
@@ -420,8 +421,101 @@ class BehaviorAccountantTests(unittest.TestCase):
         )
         self.assertIn("final_bid", [e.event_type for e in acc.events])
 
+    def test_pelios_canonical_slug_consumes_free_clue(self):
+        acc = BehaviorAccountant()
+        acc.observe(
+            round_num=1,
+            phase="线索购买",
+            offers=[],
+            sunk_cost=0,
+            seat_characters=["pelios", None, None, None],
+        )
+        acc.observe(
+            round_num=1,
+            phase="线索购买",
+            offers=[],
+            sunk_cost=18_000,
+            seat_characters=["pelios", None, None, None],
+        )
+        row = acc.summaries[1]
+        self.assertEqual(row.skill_counter["free_clues_total"], 3)
+        self.assertEqual(row.skill_counter["free_clues_used"], 1)
+
+    def test_severian_canonical_slug_records_auction_bonus(self):
+        acc = BehaviorAccountant()
+        offers = [_offer(current_bidder_seat=1, current_bid=12_000, card_index=2)]
+        acc.observe(
+            round_num=2,
+            phase="线索拍卖",
+            offers=offers,
+            sunk_cost=0,
+            seat_characters=["severian", None, None, None],
+        )
+        row = acc.summaries[1]
+        self.assertEqual(row.skill_counter["auction_win_bonus_full_items"], 2)
+
+    def test_legacy_slug_aliases_still_resolve(self):
+        acc = BehaviorAccountant()
+        acc.observe(
+            round_num=1,
+            phase="线索购买",
+            offers=[],
+            sunk_cost=0,
+            seat_characters=["pelloy", None, None, None],
+        )
+        acc.observe(
+            round_num=1,
+            phase="线索购买",
+            offers=[],
+            sunk_cost=18_000,
+            seat_characters=["pelloy", None, None, None],
+        )
+        self.assertEqual(acc.summaries[1].skill_counter["free_clues_used"], 1)
+
+        legacy = BehaviorAccountant()
+        legacy.observe(
+            round_num=2,
+            phase="线索拍卖",
+            offers=[_offer(current_bidder_seat=1, current_bid=12_000, card_index=2)],
+            sunk_cost=0,
+            seat_characters=["seve", None, None, None],
+        )
+        self.assertEqual(
+            legacy.summaries[1].skill_counter["auction_win_bonus_full_items"], 2
+        )
+
 
 class JevPacketTests(unittest.TestCase):
+    def test_board_summary_uses_canonical_board_item_fields(self):
+        state = MatchState(
+            venue="fuhao",
+            round_num=1,
+            phase="线索购买",
+            board_items=[
+                BoardItem(
+                    r0=0,
+                    c0=0,
+                    r1=1,
+                    c1=1,
+                    is_full_info=True,
+                    est_expected=None,
+                ),
+                BoardItem(
+                    r0=2,
+                    c0=0,
+                    r1=3,
+                    c1=2,
+                    is_full_info=True,
+                    est_expected=123_456,
+                ),
+            ],
+        )
+        summary = state.to_jev_packet().board_summary
+        self.assertEqual(summary["items_detected"], 2)
+        self.assertEqual(summary["full_info_items"], 2)
+        self.assertEqual(summary["known_value"], 123_456)
+        self.assertEqual(summary["total_cells"], 4 + 6)
+
     def test_seat_characters_fixed_order(self):
         state = MatchState(
             venue="fuhao",

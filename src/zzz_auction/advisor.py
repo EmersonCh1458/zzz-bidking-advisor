@@ -36,7 +36,6 @@ from .policy import (
     VenueEconomics,
     _leader_bid,
     _my_rank,
-    blend_system1_valuation,
     clue_lock_opportunity_cost,
     clue_max_wtp,
     clue_pool_information_factor,
@@ -47,7 +46,6 @@ from .policy import (
     resolve_system_route,
     should_snipe,
     summarize_outline_risk,
-    system1_card_signal,
 )
 
 VENUE_LABELS = {"dazhong": "大众场", "xingui": "新贵场", "fuhao": "富豪场"}
@@ -86,15 +84,6 @@ def snipe_decision_label(decision: SnipeDecision) -> Dict[str, str]:
     }
 
 
-QUALITY_BASE_VALUE = {
-    1: 20_000.0,
-    2: 55_000.0,
-    3: 160_000.0,
-    4: 420_000.0,
-    5: 1_000_000.0,
-}
-
-
 def _profile_for_state(state: MatchState) -> Optional[CharacterProfile]:
     try:
         return self_character(state)
@@ -107,17 +96,6 @@ def _constraints_for_state(state: MatchState) -> CharacterConstraints:
     if profile is None:
         return CharacterConstraints()
     return derive_constraints(profile, max(1, state.round_num), state.clues.raw_texts)
-
-
-def _offer_grade(offer: ClueOffer) -> float:
-    quality = int(offer.quality or 1)
-    base = QUALITY_BASE_VALUE.get(quality, 0.0)
-    if offer.shape:
-        rows, cols = offer.shape
-        base *= 1.0 + 0.10 * max(0, rows * cols - 1)
-    if offer.offer_type == "auction":
-        base *= 0.92  # 公开信息 + 锁仓机会成本
-    return base
 
 
 OUTLINE_CLUE_DEDUP_FACTOR = 0.55
@@ -331,6 +309,18 @@ def _structured_clue_eig(
                 dims.append("category")
             if any(w in text for w in ("尺寸", "大小", "格数", "占地", "形状")):
                 dims.append("cell_size")
+            if any(
+                w in text for w in ("总价值", "总价", "合计价值", "价值合计", "总金额")
+            ):
+                dims.append("total_value")
+            if any(w in text for w in ("平均", "均价", "AVG")):
+                dims.append("avg_value")
+            if any(w in text for w in ("总占格", "占格总数", "总格数", "占格数总计")):
+                if "cell_size" in dims:
+                    dims.remove("cell_size")
+                dims.append("total_cells")
+            if any(w in text for w in ("总件数", "件数", "数量", "个数", "藏品数")):
+                dims.append("count")
     if not dims:
         return 0.0, []
 
@@ -345,6 +335,10 @@ def _structured_clue_eig(
         "category": 70_000.0,
         "outline": 110_000.0,
         "cell_size": 85_000.0,
+        "count": 45_000.0,
+        "total_value": 75_000.0,
+        "avg_value": 60_000.0,
+        "total_cells": 70_000.0,
         "full": 190_000.0,
     }
     value = 0.0
@@ -356,15 +350,17 @@ def _structured_clue_eig(
         value += base.get(dim, 0.0)
 
     if scope == "specific_quality" and offer.target_value:
-        label = str(offer.target_value).upper()
+        label = str(offer.target_value).upper().rstrip("★☆")
         quality_id = next(
             (qid for qid, qlabel in QUALITY_LABELS.items() if qlabel == label), None
         )
+        if quality_id is None and label.isdigit():
+            quality_id = int(label)
         if quality_id is not None:
             if quality_id in constraints.exhausted_qualities:
                 value *= 0.15
                 notes.append(
-                    f"{QUALITY_LABELS[quality_id]} 品质已被角色技能排空，线索边际价值极低"
+                    f"{_quality_label(quality_id)} 品质已被角色技能排空，线索边际价值极低"
                 )
             elif quality_id >= 4:
                 value *= 1.15
@@ -415,6 +411,118 @@ def _structured_clue_eig(
     return value, notes
 
 
+def _quality_label(quality: Optional[int]) -> str:
+    if quality is None:
+        return "?"
+    return QUALITY_LABELS.get(int(quality), f"{int(quality)}★")
+
+
+def _clue_novelty(
+    state: MatchState,
+    prediction: PredictionResult,
+    offer: ClueOffer,
+    constraints: CharacterConstraints,
+) -> tuple[float, List[str]]:
+    """Discount information that is already exhausted/redundant downstream.
+
+    Star tier is deliberately *not* used here: a 6★ clue about an already
+    revealed quality/category must not outrank a lower-star clue that actually
+    reduces the remaining valuation spread.
+    """
+    novelty = 1.0
+    notes: List[str] = []
+    quality = int(offer.quality or 0)
+    exhausted_qualities = set(constraints.exhausted_qualities or set()) | set(
+        state.clues.exhausted_qualities or []
+    )
+    if quality and quality in exhausted_qualities:
+        novelty *= 0.15
+        notes.append(f"{_quality_label(quality)} 品质已排空，线索信息冗余")
+
+    category_id = _offer_category_id(offer)
+    exhausted_categories = set(constraints.exhausted_categories or set()) | set(
+        state.clues.exhausted_categories or []
+    )
+    if category_id and category_id in exhausted_categories:
+        novelty *= 0.20
+        notes.append(
+            f"{CATEGORY_NAMES.get(category_id, category_id)} 品类已揭示，线索信息冗余"
+        )
+    elif category_id and category_id in (constraints.grey_allowed_categories or set()):
+        novelty *= 0.55
+        notes.append("该品类已被灰框角色技能覆盖，增量信息有限")
+
+    unknown_cells = max(0.0, float(prediction.unknown_cells or 0.0))
+    if unknown_cells <= 4.0:
+        novelty *= 0.35
+        notes.append("盘面已基本显形，线索可带来的下游增量有限")
+
+    scope = getattr(offer, "target_scope", "unknown") or "unknown"
+    if scope == "highest_quality" and int(state.clues.highest_quality or 0) >= 5:
+        top = (state.clues.by_quality or {}).get(5)
+        if top is not None and int(getattr(top, "count", 0) or 0) > 0:
+            novelty *= 0.45
+            notes.append("最高品质已由统计线索覆盖，重复最高品质线索价值下降")
+    return max(0.0, novelty), notes
+
+
+def _clue_outcome_ev(
+    state: MatchState,
+    prediction: PredictionResult,
+    offer: ClueOffer,
+    constraints: CharacterConstraints,
+    outline_eig: float,
+    structured_eig: float,
+    pool_factor: float,
+) -> tuple[float, float, List[str]]:
+    """Value a clue strictly by its downstream outcome ΔEV.
+
+    Three outcome channels, all scaled by the early-purchase pool factor and
+    discounted when the revealed dimension is already exhausted/redundant:
+
+    1. unknown big-item risk mitigation (``outline_eig + structured_eig``);
+    2. expected reduction of the ``[p25, p75]`` / ``[ref_min, ref_max]`` spread;
+    3. final-bid overpay avoidance (upside + interquartile spread).
+
+    No quality-star or surface-variance bonus is added here.
+    """
+    info = max(0.0, float(outline_eig) + float(structured_eig))
+    novelty, notes = _clue_novelty(state, prediction, offer, constraints)
+
+    p25 = float(prediction.p25 or 0.0)
+    p75 = float(prediction.p75 or 0.0)
+    spread = max(0.0, p75 - p25)
+    if spread <= 0.0:
+        spread = max(
+            0.0, float(state.clues.ref_max or 0.0) - float(state.clues.ref_min or 0.0)
+        )
+    info_ratio = min(1.0, info / max(1.0, spread))
+    spread_gain = spread * 0.12 * info_ratio * pool_factor * novelty
+
+    risk_gain = info * pool_factor * novelty
+
+    expected_total = float(prediction.expected_total or 0.0)
+    p90 = float(prediction.p90 or 0.0)
+    upside = max(0.0, p90 - expected_total)
+    overpay_gain = (
+        (upside * 0.06 + spread * 0.02)
+        * min(1.0, info / 150_000.0)
+        * pool_factor
+        * novelty
+    )
+
+    ev = risk_gain + spread_gain + overpay_gain
+    if ev > 0:
+        notes.insert(
+            0,
+            (
+                f"下游 ΔEV +{ev:,.0f}（未知大件风险 {risk_gain:,.0f}，"
+                f"估值区间收窄 {spread_gain:,.0f}，终拍防溢价 {overpay_gain:,.0f}）"
+            ),
+        )
+    return ev, novelty, notes
+
+
 def _outline_risk_payload(risk: OutlineRiskSummary) -> Dict[str, Any]:
     return {
         "risk_score": round(float(risk.risk_score), 3),
@@ -446,7 +554,27 @@ def _append_unique(target: List[str], items: Iterable[str]) -> None:
             target.append(item)
 
 
-def _system1_context(state: MatchState):
+def _s2_quantiles_from_prediction(
+    prediction: Optional[PredictionResult],
+) -> Optional[Dict[str, float]]:
+    if prediction is None:
+        return None
+    return {
+        "expected": float(prediction.expected_total),
+        "median": float(prediction.median_total),
+        "p10": float(prediction.p10),
+        "p25": float(prediction.p25),
+        "p75": float(prediction.p75),
+        "p90": float(prediction.p90),
+        "known_expected": float(prediction.known_expected),
+        "unknown_cells": float(prediction.unknown_cells),
+    }
+
+
+def _system1_context(
+    state: MatchState,
+    prediction: Optional[PredictionResult] = None,
+):
     """Run S1 once per frame; any failure silently means S2.
 
     Imported lazily so tests and deployments without the ONNX runtime (or
@@ -454,13 +582,52 @@ def _system1_context(state: MatchState):
     """
     try:
         from .jev_inference import predict_snapshot
+        from .policy import infer_dynamic_opponent_posteriors
 
-        packet = state.to_jev_packet()
+        packet = state.to_jev_packet(
+            opponent_posteriors=infer_dynamic_opponent_posteriors(state),
+            s2_quantiles=_s2_quantiles_from_prediction(prediction),
+        )
         result = predict_snapshot(packet)
         route = resolve_system_route(packet, result, state.parse_confidence)
         return packet, result, route
     except Exception:
         return {}, None, SystemRoute("S2", "Jev 推理异常，回退 System 2")
+
+
+def _final_bid_s1_signal(
+    plan_action: str,
+    route: SystemRoute,
+    jev_result: Any,
+) -> Optional[Dict[str, Any]]:
+    if not route.uses_system1 or jev_result is None:
+        return None
+    raw_probs = getattr(jev_result, "card_positive_prob", ())
+    if len(raw_probs) < 3:
+        return None
+    probs = [round(float(p), 4) for p in raw_probs[:3]]
+    best_idx = max(range(3), key=lambda i: probs[i])
+    ordered = sorted(probs, reverse=True)
+    margin = ordered[0] - ordered[1]
+    action_name = ("pass", "raise_1", "raise_2")[best_idx]
+    warning = bool(plan_action == "raise" and best_idx == 0 and margin >= 0.12)
+    note = ""
+    if warning:
+        note = (
+            f"[S1博弈预警] 追高溢价风险高(吃分红 {probs[0]:.0%} vs 加价 "
+            f"{max(probs[1], probs[2]):.0%})，建议谨慎止损"
+        )
+    elif margin >= 0.12 and plan_action in ("hold", "abandon") and best_idx == 0:
+        note = f"[S1博弈确认] 建议保持/吃分红({probs[0]:.0%})"
+    elif margin >= 0.12 and plan_action == "raise" and best_idx in (1, 2):
+        note = f"[S1博弈确认] 支持加{best_idx}档({probs[best_idx]:.0%})"
+    return {
+        "action": action_name,
+        "probs": probs,
+        "margin": round(margin, 4),
+        "warning": warning,
+        "note": note,
+    }
 
 
 def _route_fields(route: SystemRoute, jev_result: object = None) -> Dict[str, Any]:
@@ -483,8 +650,7 @@ def advise_clue_buy(
     """Pick the best personal clue to buy during the 28s buy phase."""
     econ = economics or load_venue_economics(state.venue)
     cons = constraints or _constraints_for_state(state)
-    _, jev_result, route = _system1_context(state)
-    s1_active = route.uses_system1
+    _, jev_result, route = _system1_context(state, prediction)
     cards = [
         o
         for o in (offers if offers is not None else state.round_offers)
@@ -500,7 +666,6 @@ def advise_clue_buy(
             **_route_fields(route, jev_result),
         }
 
-    variance = max(0.0, float(prediction.p75) - float(prediction.p25))
     scored: List[Dict[str, Any]] = []
     for offer in cards:
         eligible = True
@@ -522,33 +687,27 @@ def advise_clue_buy(
         structured_eig, structured_notes = _structured_clue_eig(
             state, prediction, offer, cons
         )
-        expected_gain = (
-            (
-                _offer_grade(offer)
-                + variance * (0.012 if offer.quality and offer.quality >= 4 else 0.006)
-            )
-            * pool_factor
-            + outline_eig
-            + structured_eig
+        expected_gain, novelty, outcome_notes = _clue_outcome_ev(
+            state,
+            prediction,
+            offer,
+            cons,
+            outline_eig,
+            structured_eig,
+            pool_factor,
         )
-        if s1_active:
-            signal = system1_card_signal(jev_result, offer.card_index)
-            if signal is not None:
-                # S1 nudges the clue ranking; the price/net arithmetic stays
-                # deterministic and is recomputed below.
-                expected_gain += (signal["positive_prob"] - 0.5) * max(price, 1) * 0.35
-                notes.append(
-                    f"S1 正收益概率 {signal['positive_prob']:.0%}，"
-                    f"对手抢拍概率 {signal['opponent_snipe_prob']:.0%}"
-                )
+        notes.extend(outcome_notes)
         notes.extend(outline_notes)
         notes.extend(structured_notes)
         if pool_factor > 1.0:
             notes.append(f"4 回合线索池互斥，早买信息可用轮次系数 ×{pool_factor:.2f}")
+        free_clue_value = 0.0
         if cons.free_clues_total:
-            expected_gain += price * 0.6
+            # Free clues lower the effective cash cost; keep ``expected_gain``
+            # purely outcome-ΔEV and apply the discount to the net comparison.
+            free_clue_value = price * 0.6
             notes.append(f"佩洛伊斯免费线索余量 {cons.free_clues_total}")
-        net = expected_gain - price
+        net = expected_gain + free_clue_value - price
         scored.append(
             {
                 "card_index": offer.card_index,
@@ -560,6 +719,7 @@ def advise_clue_buy(
                 "price": price,
                 "net": net if eligible else -math.inf,
                 "structured_eig": structured_eig,
+                "novelty": novelty,
                 "notes": notes,
             }
         )
@@ -580,7 +740,7 @@ def advise_clue_buy(
         }
 
     q = best["offer"].quality
-    qlabel = QUALITY_LABELS.get(q, "?")
+    qlabel = _quality_label(q)
     reason = (
         f"{qlabel}级线索，条件期望增益约 {best['expected_gain']:,.0f}，"
         f"价格 {best['price']:,}，净增益 {best['net']:,.0f}"
@@ -603,7 +763,7 @@ def _public_offer(row: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "card_index": offer.card_index,
         "quality": offer.quality,
-        "quality_label": QUALITY_LABELS.get(offer.quality or 0, "?"),
+        "quality_label": _quality_label(offer.quality),
         "category_id": offer.category_id,
         "category_name": CATEGORY_NAMES.get(offer.category_id or 0, ""),
         "shape": offer.shape,
@@ -614,6 +774,7 @@ def _public_offer(row: Dict[str, Any]) -> Dict[str, Any]:
         "outline_reveal": bool(row.get("outline_reveal")),
         "outline_eig": round(float(row.get("outline_eig", 0.0)), 1),
         "structured_eig": round(float(row.get("structured_eig", 0.0)), 1),
+        "information_novelty": round(float(row.get("novelty", 1.0)), 3),
         "target_scope": getattr(offer, "target_scope", "unknown"),
         "target_value": getattr(offer, "target_value", None),
         "reveal_count": int(getattr(offer, "reveal_count", 0) or 0),
@@ -635,7 +796,7 @@ def advise_clue_auction(
     """Advise on the 20s clue auction (three BID cards, locked lead)."""
     econ = economics or load_venue_economics(state.venue)
     cons = constraints or _constraints_for_state(state)
-    _, jev_result, route = _system1_context(state)
+    _, jev_result, route = _system1_context(state, prediction)
     cards = [o for o in state.round_offers if o.offer_type == "auction"]
     target = offer or (cards[0] if cards else None)
     if target is None:
@@ -648,25 +809,23 @@ def advise_clue_auction(
         }
 
     current = int(target.current_bid or target.high_bid or target.price or 0)
-    uplift = _offer_grade(target) * 0.30
+    pool_factor = clue_pool_information_factor(state.round_num)
     outline_eig, outline_notes = _outline_clue_eig(state, prediction, target, cons)
     structured_eig, structured_notes = _structured_clue_eig(
         state, prediction, target, cons
     )
-    uplift += outline_eig * 0.45 + structured_eig * 0.50
+    outcome_ev, novelty, outcome_notes = _clue_outcome_ev(
+        state,
+        prediction,
+        target,
+        cons,
+        outline_eig,
+        structured_eig,
+        pool_factor,
+    )
+    uplift = outcome_ev
     if cons.auction_win_bonus_full_items:
         uplift += float(cons.auction_win_bonus_full_items) * 85_000.0
-    s1_note = ""
-    if route.uses_system1:
-        signal = system1_card_signal(jev_result, target.card_index)
-        if signal is not None:
-            uplift += max(0.0, signal["expected_positive_net"]) * 0.30
-            snipe = max(0.0, min(1.0, signal["opponent_snipe_prob"]))
-            if snipe > 0.5:
-                uplift *= max(0.60, 1.0 - 0.25 * (snipe - 0.5))
-            s1_note = (
-                f"S1 正收益概率 {signal['positive_prob']:.0%}，对手抢拍概率 {snipe:.0%}"
-            )
     left = (
         rounds_left if rounds_left is not None else max(1, 5 - max(1, state.round_num))
     )
@@ -686,8 +845,8 @@ def advise_clue_auction(
         reason += (
             f"；赛维里安每次拍得额外 {cons.auction_win_bonus_full_items} 件完整物品"
         )
-    if s1_note:
-        reason += "；" + s1_note
+    if outcome_notes:
+        reason += "；" + "；".join(outcome_notes)
     if outline_notes:
         reason += "；" + "；".join(outline_notes)
     if structured_notes:
@@ -707,6 +866,17 @@ def advise_clue_auction(
             reason += "；" + "；".join(outline_notes)
         if structured_notes:
             reason += "；" + "；".join(structured_notes)
+    s1_snipe_prob: Optional[float] = None
+    if (
+        route.uses_system1
+        and jev_result is not None
+        and getattr(jev_result, "card_opponent_snipe_prob", None)
+    ):
+        snipe_probs = tuple(jev_result.card_opponent_snipe_prob)
+        idx = max(0, min(len(snipe_probs) - 1, int(target.card_index or 1) - 1))
+        s1_snipe_prob = round(float(snipe_probs[idx]), 4)
+        if s1_snipe_prob >= 0.55:
+            reason += f"；[S1截胡预警] 对手强抢风险 {s1_snipe_prob:.0%}"
     return {
         "action": action,
         "card_index": target.card_index,
@@ -714,6 +884,8 @@ def advise_clue_auction(
         "max_wtp": round(wtp, 1),
         "opportunity_cost": round(opportunity, 1),
         "expected_uplift": round(uplift, 1),
+        "downstream_ev": round(outcome_ev, 1),
+        "information_novelty": round(novelty, 3),
         "outline_reveal": bool(outline_notes),
         "outline_eig": round(outline_eig, 1),
         "outline_notes": outline_notes,
@@ -727,6 +899,7 @@ def advise_clue_auction(
         "suppressed": bool(suppressed),
         "reason": reason,
         "locked": target.locked,
+        "system1_snipe_prob": s1_snipe_prob,
         **_route_fields(route, jev_result),
     }
 
@@ -742,12 +915,14 @@ def advise_final_bid(
     econ = economics or load_venue_economics(state.venue)
     if final_state is not None and state.final_bid_state is not final_state:
         state = state.model_copy(update={"final_bid_state": final_state})
-    _, jev_result, route = _system1_context(state)
-    if route.uses_system1:
-        prediction = blend_system1_valuation(prediction, jev_result)
+    _, jev_result, route = _system1_context(state, prediction)
     risk = outline_risk or summarize_outline_risk(state, prediction)
     plan = plan_final_bid(prediction, state, econ, outline_risk=risk)
     panel = state.final_bid_state or FinalBidState()
+    s1_signal = _final_bid_s1_signal(plan.action, route, jev_result)
+    reason = plan.reason + (
+        f"；{s1_signal['note']}" if s1_signal and s1_signal["note"] else ""
+    )
     return {
         "action": plan.action,
         "instruction": plan.instruction,
@@ -759,7 +934,7 @@ def advise_final_bid(
         "expected_dividend": round(plan.expected_dividend, 1),
         "incremental_value": round(plan.incremental_value, 1),
         "all_in_cost": plan.all_in_cost,
-        "reason": plan.reason,
+        "reason": reason,
         "press_path": list(plan.press_path),
         "sunk_cost": state.sunk_cost,
         "leader_bid": _leader_bid(panel),
@@ -767,6 +942,7 @@ def advise_final_bid(
         "is_leading": bool(panel.is_leading),
         "must_raise": panel.must_raise,
         "outline_risk": _outline_risk_payload(risk),
+        "system1_signal": s1_signal,
         **_route_fields(route, jev_result),
     }
 
@@ -821,7 +997,7 @@ def build_advice(
         simulations=0,
         effective_sample_size=0,
     )
-    _, jev_result, route = _system1_context(state)
+    _, jev_result, route = _system1_context(state, prediction)
 
     outline_risk = summarize_outline_risk(state, prediction)
     clue_buy = (
@@ -959,12 +1135,22 @@ def build_advice(
         snipe_threat_level = max(
             snipe_candidates, key=lambda lvl: THREAT_RANK.get(lvl, 1)
         )
+        already_sniped = any(
+            str(getattr(event, "event_type", "")) == "snipe_rush"
+            and bool(getattr(event, "is_self", False))
+            and int(getattr(event, "round_num", 0) or 0) == int(state.round_num)
+            for event in state.events or []
+        ) or any(
+            int(getattr(row, "seat", 0) or 0) == 1
+            and int(state.round_num) in (getattr(row, "sniped_rounds", []) or [])
+            for row in state.behavior or []
+        )
         decision = should_snipe(
             state.round_num,
             econ,
             prediction.p50 * 0.25,
             snipe_threat_level,
-            already_sniped=False,
+            already_sniped=already_sniped,
             outline_risk=outline_risk,
         )
         snipe = {
@@ -1048,7 +1234,7 @@ def build_final_advice(
     a subset with the same keys the HUD reads during the final phase.
     """
     econ = economics or load_venue_economics(state.venue)
-    _, jev_result, route = _system1_context(state)
+    _, jev_result, route = _system1_context(state, prediction)
     outline_risk = summarize_outline_risk(state, prediction)
     final = advise_final_bid(
         state, prediction, state.final_bid_state, econ, outline_risk=outline_risk

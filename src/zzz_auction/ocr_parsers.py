@@ -157,7 +157,7 @@ def parse_quality(text: str) -> Optional[int]:
     match = re.search(r"([CBASZ])\s*级", upper)
     if match:
         return LABEL_TO_QUALITY.get(match.group(1))
-    match = re.search(r"([1-5])\s*星", str(text or ""))
+    match = re.search(r"([1-6])\s*(?:星|★|☆)", str(text or ""))
     return int(match.group(1)) if match else None
 
 
@@ -232,10 +232,26 @@ def parse_clue_structure(text: str) -> Dict[str, object]:
             dims.append("quality")
         if re.search(r"品类|类别|类型", raw):
             dims.append("category")
-        if re.search(r"尺寸|大小|格数|占地|形状", raw):
+        total_cells = bool(re.search(r"总占格|占格总数|总格数|占格数总计|总占地", raw))
+        if total_cells:
+            dims.append("total_cells")
+        elif re.search(r"尺寸|大小|格数|占地|形状", raw):
             dims.append("cell_size")
-        if not dims and scope in ("highest_quality", "random"):
+        if re.search(r"总件数|件数|数量|个数|藏品数", raw):
+            dims.append("count")
+        if re.search(r"总价值|总价|合计价值|价值合计|总金额", raw):
+            dims.append("total_value")
+        if re.search(r"平均|均价|AVG", raw, re.IGNORECASE):
+            dims.append("avg_value")
+        if count > 0 and (
+            "total_value" in dims or "avg_value" in dims or "total_cells" in dims
+        ):
+            dims.append("count")
+        if not dims and scope in ("highest_quality", "random", "specific_quality"):
             dims = ["quality"]
+
+    # Preserve a stable dimension order and drop duplicates.
+    dims = list(dict.fromkeys(dims))
 
     seat: Optional[int] = None
     for pattern in (

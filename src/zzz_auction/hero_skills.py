@@ -17,6 +17,24 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 QUALITY_NAME_TO_ID: Dict[str, int] = {"C": 1, "B": 2, "A": 3, "S": 4, "Z": 5}
 
+# Canonical character slugs live in ``data/characters.json``.  Older builds and
+# some offline fixtures still carry the legacy spellings; keep them resolvable
+# without duplicating the skill table.
+SLUG_ALIASES: Dict[str, str] = {
+    "pelloy": "pelios",
+    "perois": "pelios",
+    "seve": "severian",
+    "ju_fufu": "severian",
+}
+
+
+def canonical_slug(slug: Optional[str]) -> Optional[str]:
+    """Normalize a character slug to its canonical ``characters.json`` form."""
+    value = (slug or "").strip().lower()
+    if not value:
+        return None
+    return SLUG_ALIASES.get(value, value)
+
 
 @dataclass(frozen=True)
 class HeroSkill:
@@ -78,8 +96,8 @@ HERO_SKILLS: Dict[str, HeroSkill] = {
         category_by_round={2: (5,), 3: (5,)},
         notes="R1 数量 / R2 轮廓 / R3 品质",
     ),
-    "pelloy": HeroSkill(
-        slug="pelloy",
+    "pelios": HeroSkill(
+        slug="pelios",
         name="免费线索",
         trigger_rounds=(1, 2, 3, 4),
         free_clues=3,
@@ -98,8 +116,8 @@ HERO_SKILLS: Dict[str, HeroSkill] = {
         trigger_rounds=(1,),
         notes="R1 锁定 Z 级数量",
     ),
-    "seve": HeroSkill(
-        slug="seve",
+    "severian": HeroSkill(
+        slug="severian",
         name="额外揭示",
         trigger_rounds=(1, 2, 3, 4),
         auction_bonus_full_items=2,
@@ -131,10 +149,8 @@ HERO_SKILLS: Dict[str, HeroSkill] = {
 
 
 def skill_for(slug: Optional[str]) -> Optional[HeroSkill]:
-    """Look up a skill by slug (case/whitespace tolerant)."""
-    if not slug:
-        return None
-    return HERO_SKILLS.get(str(slug).strip().lower())
+    """Look up a skill by canonical or legacy slug (case/whitespace tolerant)."""
+    return HERO_SKILLS.get(canonical_slug(slug))
 
 
 def apply_round_start(
@@ -178,7 +194,7 @@ def apply_round_start(
 
 
 def free_clue_budget(slug: Optional[str], used: int = 0) -> int:
-    """Remaining free personal clues (pelloy keeps unused ones across rounds)."""
+    """Remaining free personal clues (pelios keeps unused ones across rounds)."""
     skill = skill_for(slug)
     if skill is None or skill.free_clues <= 0:
         return 0

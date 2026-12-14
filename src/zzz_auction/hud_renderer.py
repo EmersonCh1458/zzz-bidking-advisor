@@ -171,12 +171,16 @@ def _build_action(
         target = f"目标 {wan(fb.get('target_bid'))}" if fb.get("target_bid") is not None else ""
         rem = fb.get("remaining_bids")
         quota = f" · 余{rem}/{fb.get('max_bids', 5)}" if rem is not None else ""
-        tone = "bad" if fb_act == "abandon" else "good"
+        s1_warn = bool((fb.get("system1_signal") or {}).get("warning"))
+        tone = "bad" if fb_act == "abandon" else ("warn" if (s1_warn and fb_act == "raise") else "good")
+        tail = f"{target}{quota}".strip()
+        if s1_warn:
+            tail = f"{tail} · S1预警" if tail else "S1预警"
         return (
             tone,
             _ACTION_LABELS.get(fb_act, str(fb_act)),
             str(fb.get("instruction") or fb.get("reason") or ""),
-            f"{target}{quota}".strip(),
+            tail,
         )
 
     ca = advice.get("clue_auction") or {}

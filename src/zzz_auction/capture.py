@@ -4,6 +4,7 @@ import threading
 import time
 from typing import Callable, List, Optional
 
+import cv2
 import mss
 import numpy as np
 
@@ -26,6 +27,12 @@ def list_monitors() -> List[dict]:
                 }
             )
         return mons
+
+
+def _bgra_to_bgr(raw) -> np.ndarray:
+    """Convert an mss BGRA grab to a contiguous 3-channel BGR frame."""
+    frame = np.asarray(raw, dtype=np.uint8)
+    return cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
 
 
 class ScreenCaptureWorker:
@@ -173,9 +180,7 @@ class ScreenCaptureWorker:
                 idx = 1
             mon = sct.monitors[idx]
             raw = sct.grab(mon)
-            # BGRA -> BGR
-            frame = np.array(raw, dtype=np.uint8)[:, :, :3].copy()
-            return frame
+            return _bgra_to_bgr(raw)
 
     def _grab(self, sct: mss.mss) -> np.ndarray:
         idx = self.monitor_index
@@ -183,7 +188,7 @@ class ScreenCaptureWorker:
             idx = 1
         mon = sct.monitors[idx]
         raw = sct.grab(mon)
-        return np.array(raw, dtype=np.uint8)[:, :, :3]
+        return _bgra_to_bgr(raw)
 
     def _capture_loop(self, stop_event: threading.Event) -> None:
         try:

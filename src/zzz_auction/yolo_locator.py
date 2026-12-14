@@ -328,7 +328,7 @@ class YoloLocator:
         h, w = frame_bgr.shape[:2]
         canvas, r, pad_x, pad_y = _letterbox(frame_bgr, self.imgsz)
         blob = canvas[:, :, ::-1].astype(np.float32) / 255.0
-        blob = np.transpose(blob, (2, 0, 1))[None]
+        blob = np.ascontiguousarray(np.transpose(blob, (2, 0, 1))[None])
         inp = self.session.get_inputs()[0].name
         out = self.session.run(None, {inp: blob})[0]
         arr = np.asarray(out)
@@ -336,13 +336,21 @@ class YoloLocator:
             arr = arr[0]
         if arr.shape[0] < arr.shape[1]:
             arr = arr.T  # (8400, 4 + classes)
+        if arr.shape[0] == 0 or arr.shape[1] <= 4:
+            return []
+        # Vectorised confidence/class gate: ~8.4k candidate rows are reduced
+        # to a handful before any Box object is allocated.
+        cls_scores = arr[:, 4:]
+        cls_ids = np.argmax(cls_scores, axis=1)
+        scores = cls_scores[np.arange(arr.shape[0]), cls_ids]
+        mask = (scores >= self.conf) & (cls_ids < len(CLASS_NAMES))
+        if not mask.any():
+            return []
+        kept = arr[mask]
+        kept_ids = cls_ids[mask]
+        kept_scores = scores[mask]
         boxes: List[Box] = []
-        for row in arr:
-            cls_scores = row[4:]
-            cls_id = int(np.argmax(cls_scores))
-            score = float(cls_scores[cls_id])
-            if score < self.conf or cls_id >= len(CLASS_NAMES):
-                continue
+        for row, cls_id, score in zip(kept, kept_ids, kept_scores):
             cx, cy, bw, bh = (float(v) for v in row[:4])
             boxes.append(
                 Box(
@@ -350,8 +358,8 @@ class YoloLocator:
                     y0=(cy - bh / 2 - pad_y) / r,
                     x1=(cx + bw / 2 - pad_x) / r,
                     y1=(cy + bh / 2 - pad_y) / r,
-                    score=score,
-                    label=CLASS_NAMES[cls_id],
+                    score=float(score),
+                    label=CLASS_NAMES[int(cls_id)],
                 )
             )
         boxes = _nms(boxes, self.iou)

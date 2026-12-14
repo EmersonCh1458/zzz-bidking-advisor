@@ -262,8 +262,8 @@ class FinalPanelRankingTests(unittest.TestCase):
         )
         self.assertIsNotNone(state)
         self.assertTrue(state.must_raise)
-        # Row 0 is us by amount (4,100,000 == my bid), not by a faked badge.
-        self.assertTrue(state.rankings[0].is_self)
+        # No badge can be read: an equal amount must NOT fabricate a 1P row.
+        self.assertFalse(state.rankings[0].is_self)
         self.assertFalse(state.is_leading)
         # The other rows have no readable badge, so they stay unnamed.
         self.assertEqual(state.rankings[1].player, "")

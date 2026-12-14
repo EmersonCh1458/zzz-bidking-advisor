@@ -5,19 +5,53 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import threading
 import time
 import zipfile
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Deque, Dict, List, Literal, Optional, TextIO, Tuple
 
 from .paths import runtime_root
 
 SliceMode = Literal["smart", "10m", "20m"]
 DEFAULT_RETENTION_SEC = 25 * 60
 SMART_WINDOW_HALF_SEC = 5 * 60
+
+# 脱敏规则：只做本地正则替换，不联网、不依赖外部服务。
+_WINDOWS_HOME_RE = re.compile(r"([A-Za-z]:[\\/]Users[\\/])([^\\/\s\"'<>|]+)")
+_UNIX_HOME_RE = re.compile(r"(/(?:home|Users)/)([^/\s\"'<>|]+)")
+_PRIVATE_IP_RE = re.compile(
+    r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+    r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
+    r"|192\.168\.\d{1,3}\.\d{1,3})\b"
+)
+
+
+def redact_text(text: str, nicknames: Optional[List[str]] = None) -> str:
+    """脱敏用户主目录、内网 IP 与已知玩家昵称。"""
+    if not text:
+        return ""
+    out = _WINDOWS_HOME_RE.sub(lambda m: f"{m.group(1)}<REDACTED>", text)
+    out = _UNIX_HOME_RE.sub(lambda m: f"{m.group(1)}<REDACTED>", out)
+    out = _PRIVATE_IP_RE.sub("<LAN_IP>", out)
+    names = {
+        str(name).strip()
+        for name in (nicknames or [])
+        if str(name).strip() and len(str(name).strip()) >= 2
+    }
+    # 先替换长昵称，避免短昵称先命中导致残留
+    for name in sorted(names, key=len, reverse=True):
+        out = out.replace(name, "<PLAYER>")
+    return out
+
+
+def _known_nicknames() -> List[str]:
+    raw = str(os.environ.get("ZZZ_REDACT_NICKNAMES", "") or "")
+    return [part.strip() for part in raw.split(",") if part.strip()]
 
 
 @dataclass
@@ -26,6 +60,7 @@ class LogEntry:
     level: str
     tag: str
     message: str
+    seq: int = 0
 
     def format_line(self) -> str:
         stamp = datetime.fromtimestamp(self.ts).strftime("%H:%M:%S")
@@ -33,39 +68,80 @@ class LogEntry:
 
 
 class RollingLogBuffer:
-    """Thread-safe rolling log buffer (keeps at least 25 minutes in memory)."""
+    """Thread-safe rolling log buffer (keeps at least 25 minutes in memory).
+
+    Log entries carry a monotonically increasing ``seq`` so UI layers can tell
+    "new entries arrived" without re-rendering the whole view on every tick.
+    The log file handle is opened once and reused (flushed per line) instead of
+    being reopened for every append.
+    """
 
     def __init__(self, retention_sec: int = DEFAULT_RETENTION_SEC) -> None:
         self.retention_sec = int(retention_sec)
         self._lock = threading.Lock()
-        self._entries: List[LogEntry] = []
+        self._entries: Deque[LogEntry] = deque()
+        self._seq = 0
         self._log_file: Optional[Path] = None
+        self._file_handle: Optional[TextIO] = None
         self._write_to_file = False
 
     def set_file_logging(self, enabled: bool, log_dir: Optional[Path] = None) -> None:
         with self._lock:
             self._write_to_file = bool(enabled)
-            if enabled and self._log_file is None:
-                base = log_dir or (runtime_root() / "playtest" / "logs")
+            if not enabled:
+                self._close_file_locked()
+                self._log_file = None
+                return
+            if self._file_handle is not None:
+                return
+            base = log_dir or (runtime_root() / "playtest" / "logs")
+            try:
                 base.mkdir(parents=True, exist_ok=True)
                 stamp = time.strftime("%Y%m%d_%H%M%S")
                 self._log_file = base / f"run_{stamp}.log"
-                # The user usually enables disk logging *after* the app has
-                # already booted.  Backfill the in-memory buffer so the new
-                # file contains [BOOT]/[READY]/[HUD] context, not just logs
-                # emitted from this moment on.
-                self._flush_locked(self._entries)
+                self._file_handle = self._log_file.open("a", encoding="utf-8")
+            except OSError:
+                self._file_handle = None
+                self._log_file = None
+                return
+            # The user usually enables disk logging *after* the app has
+            # already booted.  Backfill the in-memory buffer so the new
+            # file contains [BOOT]/[READY]/[HUD] context, not just logs
+            # emitted from this moment on.
+            self._flush_locked(list(self._entries))
 
-    def _flush_locked(self, entries: List[LogEntry]) -> None:
-        if self._log_file is None or not entries:
+    def _close_file_locked(self) -> None:
+        handle = self._file_handle
+        self._file_handle = None
+        if handle is None:
             return
         try:
-            self._log_file.parent.mkdir(parents=True, exist_ok=True)
-            with self._log_file.open("a", encoding="utf-8") as fh:
-                for entry in entries:
-                    fh.write(entry.format_line() + "\n")
-        except OSError:
+            handle.flush()
+            handle.close()
+        except (OSError, ValueError):
             pass
+
+    def _flush_locked(self, entries: List[LogEntry]) -> None:
+        handle = self._file_handle
+        if handle is None or not entries:
+            return
+        try:
+            for entry in entries:
+                handle.write(entry.format_line() + "\n")
+            handle.flush()
+        except (OSError, ValueError):
+            self._close_file_locked()
+
+    def close(self) -> None:
+        """Flush and close the log file handle (safe to call repeatedly)."""
+        with self._lock:
+            self._close_file_locked()
+            self._log_file = None
+
+    @property
+    def log_path(self) -> Optional[Path]:
+        with self._lock:
+            return self._log_file
 
     def append(
         self,
@@ -75,29 +151,33 @@ class RollingLogBuffer:
         ts: Optional[float] = None,
     ) -> LogEntry:
         now = float(ts if ts is not None else time.time())
-        entry = LogEntry(
-            ts=now,
-            level=str(level or "INFO").upper(),
-            tag=str(tag or "APP").upper(),
-            message=str(message or "").strip(),
-        )
         with self._lock:
+            self._seq += 1
+            entry = LogEntry(
+                ts=now,
+                level=str(level or "INFO").upper(),
+                tag=str(tag or "APP").upper(),
+                message=str(message or "").strip(),
+                seq=self._seq,
+            )
             self._entries.append(entry)
             cutoff = now - self.retention_sec
             while self._entries and self._entries[0].ts < cutoff:
-                self._entries.pop(0)
-            if self._write_to_file and self._log_file is not None:
-                try:
-                    self._log_file.parent.mkdir(parents=True, exist_ok=True)
-                    with self._log_file.open("a", encoding="utf-8") as fh:
-                        fh.write(entry.format_line() + "\n")
-                except OSError:
-                    pass
+                self._entries.popleft()
+            if self._write_to_file and self._file_handle is not None:
+                self._flush_locked([entry])
         return entry
+
+    def last_seq(self) -> int:
+        with self._lock:
+            return self._seq
 
     def recent(self, limit: int = 120) -> List[LogEntry]:
         with self._lock:
-            return list(self._entries[-max(1, int(limit)) :])
+            if limit <= 0:
+                return []
+            count = max(1, int(limit))
+            return list(self._entries)[-count:]
 
     def all_entries(self) -> List[LogEntry]:
         with self._lock:
@@ -181,7 +261,47 @@ def _client_version() -> str:
 
         return version("zzz-bidking-advisor")
     except Exception:
-        return "0.5.0-alpha.1"
+        return "0.5.1"
+
+
+def _iter_settlement_rows(
+    path: Path, max_lines: int = 5000
+) -> List[Tuple[Optional[float], Dict[str, Any]]]:
+    """逐行读取战报文件，只保留最近 ``max_lines`` 行，避免整文件载入内存。"""
+    if not path.exists():
+        return []
+    tail: Deque[Tuple[Optional[float], Dict[str, Any]]] = deque(
+        maxlen=max(1, int(max_lines))
+    )
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                tail.append((_parse_recorded_at(obj.get("recorded_at")), obj))
+    except OSError:
+        return []
+    return list(tail)
+
+
+def _collect_nicknames(rows: List[Tuple[Optional[float], Dict[str, Any]]]) -> List[str]:
+    names = set(_known_nicknames())
+    for _ts, row in rows:
+        for section_key in ("ground_truth", "debrief"):
+            section = row.get(section_key)
+            if not isinstance(section, dict):
+                continue
+            name = str(section.get("winner_name") or "").strip()
+            if name:
+                names.add(name)
+    return sorted(names, key=len, reverse=True)
 
 
 def export_issue_bundle(
@@ -204,27 +324,14 @@ def export_issue_bundle(
         sliced_logs = source_entries[-40:]
 
     s_path = settlement_path or default_settlement_path()
+    parsed_rows = _iter_settlement_rows(s_path)
+    nicknames = _collect_nicknames(parsed_rows)
     sliced_rows: List[Dict[str, Any]] = []
-    if s_path.exists():
-        try:
-            lines = s_path.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            lines = []
-        parsed_rows: List[Tuple[Optional[float], Dict[str, Any]]] = []
-        for raw in lines:
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                obj = json.loads(raw)
-            except ValueError:
-                continue
-            ts_val = _parse_recorded_at(obj.get("recorded_at"))
-            parsed_rows.append((ts_val, obj))
+    if parsed_rows:
         for ts_val, obj in parsed_rows:
             if ts_val is not None and start_ts <= ts_val <= end_ts:
                 sliced_rows.append(anonymize_settlement_row(obj))
-        if not sliced_rows and parsed_rows:
+        if not sliced_rows:
             # If the user exported slightly outside the log window, keep at most the latest 1 row.
             latest_ts, latest_obj = parsed_rows[-1]
             if latest_ts is None or (cur - latest_ts) <= 30 * 60:
@@ -238,6 +345,7 @@ def export_issue_bundle(
         "log_to_file",
         "save_settlements",
         "lan_access",
+        "lan_pairing_required",
     ):
         if config_snapshot and k in config_snapshot:
             safe_cfg[k] = config_snapshot[k]
@@ -261,11 +369,11 @@ def export_issue_bundle(
     zip_name = f"issue_report_{time.strftime('%Y%m%d_%H%M%S', time.localtime(cur))}.zip"
     zip_path = out_base / zip_name
 
-    log_text = "\n".join(e.format_line() for e in sliced_logs) + (
-        "\n" if sliced_logs else ""
-    )
-    settlements_text = "\n".join(
-        json.dumps(r, ensure_ascii=False) for r in sliced_rows
+    log_text = redact_text(
+        "\n".join(e.format_line() for e in sliced_logs), nicknames
+    ) + ("\n" if sliced_logs else "")
+    settlements_text = redact_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in sliced_rows), nicknames
     ) + ("\n" if sliced_rows else "")
 
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -284,12 +392,15 @@ def export_issue_bundle(
         ),
         sliced_logs[-1].format_line() if sliced_logs else "无错误日志",
     )
-    summary_md = (
-        f"- **客户端版本**：`{env_info['client_version']}`\n"
-        f"- **系统环境**：`{env_info['os']}`\n"
-        f"- **切片范围**：{window_label}（日志 {len(sliced_logs)} 行，脱敏战报 {len(sliced_rows)} 局）\n"
-        f"- **最近关键日志**：`{tail_warn}`\n"
-        f"- **附件说明**：请将自动打开目录中的 `{zip_name}` 拖入下方 Issue 附件区（已自动剥离 `winner_name` 昵称）。\n"
+    summary_md = redact_text(
+        (
+            f"- **客户端版本**：`{env_info['client_version']}`\n"
+            f"- **系统环境**：`{env_info['os']}`\n"
+            f"- **切片范围**：{window_label}（日志 {len(sliced_logs)} 行，脱敏战报 {len(sliced_rows)} 局）\n"
+            f"- **最近关键日志**：`{tail_warn}`\n"
+            f"- **附件说明**：请将自动打开目录中的 `{zip_name}` 拖入下方 Issue 附件区（已自动剥离 `winner_name` 昵称）。\n"
+        ),
+        nicknames,
     )
     return {
         "zip_path": zip_path,

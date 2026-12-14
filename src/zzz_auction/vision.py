@@ -14,6 +14,7 @@ All recognition remains read-only.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -203,6 +204,8 @@ class BoardVisionParser(BoardGridMixin):
         self._final_badge_cache: Dict[str, Tuple[np.ndarray, List[str]]] = {}
         self._debrief_stabilizer = DebriefStabilizer()
         self._patch_cache: Dict[str, Tuple[np.ndarray, object]] = {}
+        self._card_timer_last: Dict[int, float] = {}
+        self._card_timer_resets: Dict[int, int] = {}
         self._frame_det_calls = 0
         self._frame_nodet_calls = 0
         self._frame_ocr_ms = 0.0
@@ -882,11 +885,17 @@ class BoardVisionParser(BoardGridMixin):
         offers: List[ClueOffer] = []
         f720 = self._f720(frame_bgr)
         gray = cv2.cvtColor(f720, cv2.COLOR_BGR2GRAY)
+        hsv720 = cv2.cvtColor(f720, cv2.COLOR_BGR2HSV)
         card_texts = [""] * len(cards)
         price_texts = [""] * len(cards)
+        current_texts = [""] * len(cards)
+        timer_texts = [""] * len(cards)
         for index, roi in enumerate(cards):
             x0, y0, x1, y1 = (int(value) for value in roi)
-            text_roi = (x0 + 120, y0 + 4, x1 - 8, y1 - 34)
+            # The audit isolates the title/body band from the leader badge and
+            # the two price regions; reading one tall block mixes "4P15,6003P"
+            # into the text and raises the current bid by one increment.
+            text_roi = (x0 + 120, y0 + 4, x1 - 8, y0 + 54)
             hit, cached_text = self._cached_patch(
                 f"card.{index}", frame_bgr, text_roi, tol=2.5
             )
@@ -915,7 +924,23 @@ class BoardVisionParser(BoardGridMixin):
             price_texts[index] = self._ocr_text_cached(
                 f"card_price.{index}",
                 frame_bgr,
-                (x0 + 120, y1 - 36, x1 - 8, y1 - 6),
+                (x0 + 120, y1 - 38, x1 - 8, y1 - 6),
+                allow_det_fallback=False,
+                scale=2.0,
+                tol=2.5,
+            )
+            current_texts[index] = self._ocr_text_cached(
+                f"card_current.{index}",
+                frame_bgr,
+                (x0 + 150, y0 + 60, x0 + 255, y0 + 92),
+                allow_det_fallback=False,
+                scale=2.0,
+                tol=2.5,
+            )
+            timer_texts[index] = self._ocr_text_cached(
+                f"card_timer.{index}",
+                frame_bgr,
+                (x0 + 12, y0 + 12, x0 + 104, y0 + 116),
                 allow_det_fallback=False,
                 scale=2.0,
                 tol=2.5,
@@ -931,7 +956,57 @@ class BoardVisionParser(BoardGridMixin):
                     detected = "auction"
                 else:
                     detected = "buy"
-            offer = parse_offer_text(text, card_index=index + 1, offer_type=detected)
+            roi = tuple(int(value) for value in cards[index])
+            next_bid = _parse_value(price_texts[index]) or 0
+            current_bid = _parse_value(current_texts[index]) or 0
+            timer_sec = _parse_seconds(timer_texts[index] or "")
+            if timer_sec is None and (timer_texts[index] or "").strip():
+                digit = re.search(r"(\d+)", timer_texts[index])
+                if digit:
+                    timer_sec = float(digit.group(1))
+            offer = parse_offer_text(
+                text,
+                card_index=index + 1,
+                offer_type=detected,
+                price=next_bid,
+                current_bid=current_bid,
+                high_bid=current_bid,
+                timer_sec=timer_sec,
+            )
+            offer.next_bid = int(next_bid)
+            offer.current_bid = int(current_bid)
+            # Never let the button's next-raise price leak into high_bid.
+            offer.high_bid = int(current_bid)
+            if offer.quality is None:
+                star = self._card_star_from_icon(hsv720, roi)
+                if star is not None:
+                    offer.quality = star
+            if detected == "auction":
+                leader = self._leader_seat_from_badge(hsv720, roi)
+                if leader is not None:
+                    offer.current_bidder_seat = leader
+                    offer.leader = f"{leader}P"
+                offer.prev_bidder_seats = self._prev_bidder_seats(hsv720, roi)
+                if phase in ("线索拍卖", "抢拍阶段") and self._buy_card_purchased(
+                    hsv720, roi
+                ):
+                    # A green check confirms the card is sold.  The winner is
+                    # still resolved from the HSV/OCR badge in
+                    # ``_fill_leader_seats``; only if both are obscured do we
+                    # fall back to 1P there.
+                    offer.purchased = True
+            if detected == "buy":
+                if self._buy_card_purchased(hsv720, roi):
+                    offer.purchased = True
+                self._apply_buy_text_flags(offer, price_texts[index])
+            if timer_sec is not None:
+                prev_timer = self._card_timer_last.get(index)
+                if prev_timer is not None and timer_sec > prev_timer + 0.9:
+                    self._card_timer_resets[index] = (
+                        self._card_timer_resets.get(index, 0) + 1
+                    )
+                self._card_timer_last[index] = timer_sec
+                offer.timer_resets = self._card_timer_resets.get(index, 0)
             if offer.price <= 0 and offer.current_bid <= 0:
                 candidates: List[int] = []
                 for source, price_strip in ((price_texts[index], True), (text, False)):
@@ -952,8 +1027,8 @@ class BoardVisionParser(BoardGridMixin):
                         break
                 if candidates:
                     if detected == "auction":
-                        offer.current_bid = int(max(candidates))
-                        offer.high_bid = max(offer.high_bid, offer.current_bid)
+                        offer.next_bid = int(max(candidates))
+                        offer.price = offer.next_bid
                     else:
                         offer.price = int(candidates[-1])
             offers.append(offer)
@@ -961,26 +1036,252 @@ class BoardVisionParser(BoardGridMixin):
             self._fill_leader_seats(frame_bgr, cards, offers)
         return offers
 
+    @staticmethod
+    def _card_star_from_icon(
+        hsv_720: np.ndarray, roi: Iterable[float]
+    ) -> Optional[int]:
+        """Infer the star tier from the coloured icon on a clue card."""
+        x0, y0, x1, y1 = (int(value) for value in roi)
+        icon = hsv_720[y0 + 22 : y0 + 72, x0 + 28 : x0 + 88]
+        if icon.size == 0:
+            return None
+        saturated = (icon[:, :, 1] > 80) & (icon[:, :, 2] > 70)
+        if float(saturated.mean()) >= 0.08:
+            hue = float(np.median(icon[:, :, 0][saturated]))
+            if hue <= 14 or hue >= 165:
+                return 6
+            if 15 <= hue <= 36:
+                return 5
+            if 125 <= hue <= 164:
+                return 4
+            if 95 <= hue <= 124:
+                return 3
+            if 45 <= hue <= 92:
+                return 2
+        if float((icon[:, :, 2] > 110).mean()) >= 0.12:
+            return 1
+        return None
+
+    @staticmethod
+    def _seat_from_hue(hue: float) -> Optional[int]:
+        if hue <= 14 or hue >= 165:
+            return 1
+        if 15 <= hue <= 40:
+            return 2
+        if 125 <= hue <= 164:
+            return 3
+        if 95 <= hue <= 124:
+            return 4
+        return None
+
+    @staticmethod
+    def _buy_card_purchased(hsv_720: np.ndarray, roi: Iterable[float]) -> bool:
+        """Detect the green checkmark drawn over a sold buy-card."""
+        x0, y0, x1, y1 = (int(value) for value in roi)
+        # Audit ROI: the check sits at the top-right corner, not the old
+        # mid-card strip.  The larger area needs a proportionally higher
+        # pixel floor so a green quality edge cannot fake a sale.
+        strip = hsv_720[y0 + 12 : y1 - 10, x1 - 65 : x1 - 5]
+        if strip.size == 0:
+            return False
+        mask = (
+            (strip[:, :, 0] >= 45)
+            & (strip[:, :, 0] <= 85)
+            & (strip[:, :, 1] > 120)
+            & (strip[:, :, 2] > 100)
+        )
+        return int(mask.sum()) >= 180
+
+    @staticmethod
+    def _apply_buy_text_flags(offer: ClueOffer, price_text: str) -> None:
+        """Read the buy-card button strip for sold/locked wording."""
+        text = price_text or ""
+        if re.search(r"已购|已售|已拍下|已拍得|已获得|SOLD", text, re.IGNORECASE):
+            offer.purchased = True
+        if re.search(r"已锁定|锁定|不可切换|已被领先", text):
+            offer.locked = True
+
+    @classmethod
+    def _leader_seat_from_badge(
+        cls, hsv_720: np.ndarray, roi: Iterable[float]
+    ) -> Optional[int]:
+        """Map the coloured leader circle (1P~4P) to a seat via HSV."""
+        x0, y0, x1, y1 = (int(value) for value in roi)
+        circle = hsv_720[y0 + 58 : y0 + 94, x0 + 118 : x0 + 162]
+        if circle.size == 0:
+            return None
+        mask = (circle[:, :, 1] > 110) & (circle[:, :, 2] > 100)
+        if int(mask.sum()) < 60:
+            return None
+        return cls._seat_from_hue(float(np.median(circle[:, :, 0][mask])))
+
+    @classmethod
+    def _prev_bidder_seats(cls, hsv_720: np.ndarray, roi: Iterable[float]) -> List[int]:
+        """Read the small overbid badges right of the current price."""
+        x0, y0, x1, y1 = (int(value) for value in roi)
+        strip = hsv_720[y0 + 62 : y0 + 90, x0 + 248 : x0 + 330]
+        if strip.size == 0:
+            return []
+        seats: List[int] = []
+        for seat in range(1, 5):
+            hue = strip[:, :, 0]
+            if seat == 1:
+                color = (hue <= 14) | (hue >= 165)
+            elif seat == 2:
+                color = (hue >= 15) & (hue <= 40)
+            elif seat == 3:
+                color = (hue >= 125) & (hue <= 164)
+            else:
+                color = (hue >= 95) & (hue <= 124)
+            mask = color & (strip[:, :, 1] > 110) & (strip[:, :, 2] > 100)
+            if int(mask.sum()) >= 8:
+                seats.append(seat)
+        return seats
+
+    def reset_offer_timer_history(self) -> None:
+        """Clear per-card countdown reset counters when a round/match changes."""
+        self._card_timer_last.clear()
+        self._card_timer_resets.clear()
+
     def _fill_leader_seats(
         self,
         frame_bgr: np.ndarray,
         cards: Iterable[Iterable[float]],
         offers: List[ClueOffer],
     ) -> None:
+        f720 = self._f720(frame_bgr)
+        hsv720 = cv2.cvtColor(f720, cv2.COLOR_BGR2HSV)
         for offer, roi in zip(offers, cards):
+            x0, y0, x1, y1 = (int(value) for value in roi)
             if offer.current_bidder_seat is None and offer.leader:
                 match = re.search(r"([1-4])\s*[Pp]", offer.leader)
                 if match:
                     offer.current_bidder_seat = int(match.group(1))
             if offer.current_bidder_seat is None:
-                x0, y0, x1, y1 = (int(value) for value in roi)
-                badge = self._ocr_text_nodet(
-                    frame_bgr, (x1 - 132, y0 + 36, x1 - 4, min(y1 - 34, y0 + 130))
-                )
-                match = re.search(r"([1-4])\s*[Pp]", badge or "")
-                if match:
-                    offer.current_bidder_seat = int(match.group(1))
-                    offer.leader = f"{offer.current_bidder_seat}P"
+                seat = self._leader_seat_from_badge(hsv720, (x0, y0, x1, y1))
+                if seat is None:
+                    badge_text = self._ocr_text_nodet(
+                        frame_bgr, (x0 + 150, y0 + 60, x0 + 255, y0 + 92)
+                    )
+                    match = re.search(r"([1-4])\s*[Pp]", badge_text or "")
+                    if match:
+                        seat = int(match.group(1))
+                if seat is not None:
+                    offer.current_bidder_seat = seat
+                    offer.leader = f"{seat}P"
+                elif offer.purchased:
+                    # The 4s settlement overlay can hide the leader badge.
+                    # Green check is our own win in that case, so only now
+                    # fall back to 1P.
+                    offer.current_bidder_seat = 1
+                    offer.leader = "1P"
+            if offer.current_bidder_seat is None or offer.current_bid > 0:
+                continue
+            # Isolated price pill: never let the OCR read the seat badge or the
+            # button strip's next-raise amount into current_bid.
+            bid_text = self._ocr_text_nodet(
+                frame_bgr, (x0 + 150, y0 + 60, x0 + 255, y0 + 92)
+            )
+            value = _parse_value(bid_text)
+            if value is not None and 500 <= value <= 50_000_000:
+                offer.current_bid = int(value)
+                offer.high_bid = int(value)
+
+    @classmethod
+    def _classify_rank_badge(
+        cls, hsv_720: np.ndarray, roi: Iterable[float]
+    ) -> Optional[int]:
+        """Classify a final-auction rank badge by its seat colour."""
+        x0, y0, x1, y1 = (int(value) for value in roi)
+        box = hsv_720[
+            max(0, y0) : min(hsv_720.shape[0], y1),
+            max(0, x0) : min(hsv_720.shape[1], x1),
+        ]
+        if box.size == 0:
+            return None
+        mask = (box[:, :, 1] > 100) & (box[:, :, 2] > 90)
+        if int(mask.sum()) < 60:
+            return None
+        return cls._seat_from_hue(float(np.median(box[:, :, 0][mask])))
+
+    def parse_seat_ready(self, frame_bgr: np.ndarray) -> List[bool]:
+        """Detect the green ready checks under the four player cards."""
+        rois = (self.roi.get("rois", {}).get("left_players", {}) or {}).get(
+            "status_badges"
+        ) or [
+            [114, 96, 152, 134],
+            [114, 210, 152, 248],
+            [114, 324, 152, 362],
+            [114, 438, 152, 476],
+        ]
+        f720 = self._f720(frame_bgr)
+        hsv = cv2.cvtColor(f720, cv2.COLOR_BGR2HSV)
+        ready: List[bool] = []
+        for roi in rois:
+            x0, y0, x1, y1 = (int(value) for value in roi)
+            box = hsv[y0:y1, x0:x1]
+            if box.size == 0:
+                ready.append(False)
+                continue
+            green = (
+                (box[:, :, 0] >= 45)
+                & (box[:, :, 0] <= 85)
+                & (box[:, :, 1] > 110)
+                & (box[:, :, 2] > 100)
+            )
+            ready.append(int(green.sum()) >= 40)
+        return ready
+
+    def parse_balance(self, frame_bgr: np.ndarray) -> Optional[int]:
+        """Read the 1P coin balance from the header (coin icon excluded)."""
+        roi = tuple(self.roi["rois"]["header"]["balance"])
+        text = self._ocr_text_nodet(frame_bgr, roi)
+        value = _parse_value(text)
+        if value is None:
+            return None
+        return int(value)
+
+    def parse_snipe_seat(
+        self, frame_bgr: np.ndarray, round_num: int, phase: str
+    ) -> Optional[int]:
+        """Return the seat wearing the persistent yellow snipe crown (R2+).
+
+        The crown stays on the avatar from the public-clue phase and through
+        the final auction (including the 4s settlement window), so it is a
+        useful fallback when the fullscreen snipe banner covers the header.
+        """
+        if int(round_num or 0) < 2:
+            return None
+        if phase not in (
+            "线索购买",
+            "抢拍阶段",
+            "公共线索",
+            "最终拍卖",
+            "出价阶段",
+        ):
+            return None
+        f720 = self._f720(frame_bgr)
+        hsv = cv2.cvtColor(f720, cv2.COLOR_BGR2HSV)
+        seat_ranges = ((95, 145), (208, 258), (322, 372), (436, 486))
+        best_seat: Optional[int] = None
+        best_count = 0
+        for seat, (y0, y1) in enumerate(seat_ranges, start=1):
+            box = hsv[y0:y1, 112:148]
+            if box.size == 0:
+                continue
+            mask = (
+                (box[:, :, 0] >= 15)
+                & (box[:, :, 0] <= 38)
+                & (box[:, :, 1] > 110)
+                & (box[:, :, 2] > 140)
+            )
+            count = int(mask.sum())
+            if count > best_count:
+                best_count = count
+                best_seat = seat
+        if best_count >= 220:
+            return best_seat
+        return None
 
     def parse_final_bid_state(
         self,
@@ -995,7 +1296,6 @@ class BoardVisionParser(BoardGridMixin):
             return None
         roi = self.roi["rois"]["final_auction"]
         rank_texts = ["1st", "2nd", "3rd", "4th"]
-        centers = [(float(r[1]) + float(r[3])) / 2.0 for r in roi["ranks"]]
         f720 = self._f720(frame_bgr)
         gray_panel = cv2.cvtColor(f720[160:425, 1020:1200], cv2.COLOR_BGR2GRAY)
 
@@ -1025,19 +1325,29 @@ class BoardVisionParser(BoardGridMixin):
                     value = 0
                 bid_texts.append(value)
             self._final_bid_cache[cache_key] = (panel_patch(0, 128), bid_texts)
-        cached_badge = self._final_badge_cache.get(cache_key)
-        if (
-            cached_badge is not None
-            and float(np.abs(panel_patch(120, 180) - cached_badge[0]).mean()) < 3.0
-        ):
-            badge_texts = list(cached_badge[1])
-        else:
-            badge_rows = [
-                self._ocr_text_nodet(frame_bgr, (1140, int(box[1]), 1200, int(box[3])))
-                for box in roi["ranks"]
+        badge_rois = roi.get("rank_badges") or [
+            [1145, 175, 1192, 215],
+            [1145, 240, 1192, 280],
+            [1145, 305, 1192, 345],
+            [1145, 370, 1192, 410],
+        ]
+        hsv720 = cv2.cvtColor(f720, cv2.COLOR_BGR2HSV)
+        badge_seats = [
+            self._classify_rank_badge(hsv720, tuple(box)) for box in badge_rois
+        ]
+        # HSV colour is authoritative; OCR the badge text only when colour
+        # classification leaves a seat unknown.
+        if any(seat is None for seat in badge_seats):
+            badge_texts = [
+                self._ocr_text_nodet(
+                    frame_bgr, (int(box[0]) - 5, int(box[1]), 1200, int(box[3]))
+                )
+                .replace(" ", "")
+                .upper()
+                for box in badge_rois
             ]
-            badge_texts = [text.replace(" ", "").upper() for text in badge_rows]
-            self._final_badge_cache[cache_key] = (panel_patch(120, 180), badge_texts)
+        else:
+            badge_texts = [""] * len(badge_rois)
         my_bid_text = self._ocr_text_nodet(frame_bgr, tuple(roi["my_bid"]))
         remaining_text = self._ocr_text_nodet(frame_bgr, tuple(roi["remaining_bids"]))
         cached = self._final_static_cache.get(cache_key)
@@ -1078,21 +1388,25 @@ class BoardVisionParser(BoardGridMixin):
             step_options=step_options,
             timer_text=timer_text,
         )
-        for row, badge in zip(state.rankings, badge_texts):
-            badge = (badge or "").strip().upper()
-            if not badge:
+        for index, (row, seat) in enumerate(zip(state.rankings, badge_seats)):
+            badge = badge_texts[index] if index < len(badge_texts) else ""
+            if seat is None:
+                match = re.search(r"([1-4])\s*P", badge or "")
+                if match:
+                    seat = int(match.group(1))
+                elif "我" in (badge or ""):
+                    seat = 1
+            if seat is not None:
+                row.player = f"{seat}P"
+                row.is_self = seat == 1
+                row.player_verified = True
                 continue
-            match = re.search(r"([1-4])\s*P", badge)
-            if match:
-                row.player = f"{match.group(1)}P"
+            if badge and re.fullmatch(r"[1-4]P", badge):
+                row.player = badge
                 row.is_self = False
                 row.player_verified = True
-        if state.my_bid and state.my_bid > 0:
-            matches = [row for row in state.rankings if row.bid == state.my_bid]
-            if len(matches) == 1:
-                matches[0].player = "我"
-                matches[0].is_self = True
-                matches[0].player_verified = True
+        # Never mark an opponent as 1P merely because my OCR'd bid equals their
+        # amount: the 1P panel keeps the last valid leader amount on screen.
         state.is_leading = bool(state.rankings and state.rankings[0].is_self)
         state.must_raise = must_raise
         if must_raise:
@@ -1467,8 +1781,27 @@ class BoardVisionParser(BoardGridMixin):
         ):
             return 1
         if saturated.mean() > 0.05:
-            hue = float(np.median(patch[:, :, 0][saturated]))
+            hue_map = patch[:, :, 0]
+            hue = float(np.median(hue_map[saturated]))
             if hue <= 14 or hue >= 165:
+                # 6★ uses a red *border* around a non-red centre; 5★ is a
+                # solid red badge.  Detect the ring without retraining YOLO.
+                red = saturated & ((hue_map <= 14) | (hue_map >= 165))
+                height, width = red.shape
+                if height >= 8 and width >= 8:
+                    ring = np.concatenate(
+                        [
+                            red[:2, :].ravel(),
+                            red[-2:, :].ravel(),
+                            red[:, :2].ravel(),
+                            red[:, -2:].ravel(),
+                        ]
+                    )
+                    inner = red[3:-3, 4:-4]
+                    ring_frac = float(ring.mean()) if ring.size else 0.0
+                    inner_frac = float(inner.mean()) if inner.size else 0.0
+                    if ring_frac >= 0.45 and inner_frac <= ring_frac * 0.55:
+                        return 6
                 return 5
             if 15 <= hue <= 36:
                 return 4
@@ -1655,15 +1988,21 @@ class BoardVisionParser(BoardGridMixin):
                         hsv[max(0, iy - 10) : min(REF_H, iy + 10), 715:745]
                     )
                 if quality is not None:
-                    _merge_stat(clues.by_quality.setdefault(quality, StatRow()), stat)
+                    self._merge_stat(
+                        clues.by_quality.setdefault(quality, StatRow()), stat
+                    )
             elif section == "type":
                 category = self._category_for_table_row(gray, row_y)
                 if category is not None:
-                    _merge_stat(clues.by_category.setdefault(category, StatRow()), stat)
+                    self._merge_stat(
+                        clues.by_category.setdefault(category, StatRow()), stat
+                    )
             elif section == "size":
                 size = self._count_size_icon_cells(gray, row_y)
                 if size is not None:
-                    _merge_stat(clues.by_cell_size.setdefault(size, StatRow()), stat)
+                    self._merge_stat(
+                        clues.by_cell_size.setdefault(size, StatRow()), stat
+                    )
 
     def parse_clue_texts(
         self,
@@ -1677,6 +2016,10 @@ class BoardVisionParser(BoardGridMixin):
             return
         lines = [text for _, _, text, _ in sorted(entries, key=lambda e: (e[1], e[0]))]
         self._apply_clue_text("".join(lines).replace(" ", ""), clues)
+
+    def apply_clue_text(self, full_text: str, clues: AggregateClues) -> None:
+        """Public entry: re-apply clue text after a purchase or auction win."""
+        self._apply_clue_text(full_text, clues)
 
     def _apply_clue_text(self, full_text: str, clues: AggregateClues) -> None:
         apply_clue_text(full_text, clues)
@@ -1762,24 +2105,35 @@ class MatchStateTracker:
         self.state = MatchState()
         self._last_revealed_count = 0
         self._last_thumb: Optional[np.ndarray] = None
+        self._last_right_thumb: Optional[np.ndarray] = None
+        self._last_status_thumb: Optional[np.ndarray] = None
+        self._last_board_thumb: Optional[np.ndarray] = None
         self.last_changed: bool = True
         self._pending_players: Optional[List[PlayerSlot]] = None
         self._roster_slugs: Tuple[str, ...] = ()
         self._venue_confirmed: bool = False
         self.last_final_parse_ms: float = 0.0
         self._idle_since: Optional[float] = None
+        self._seat_ready_since: List[Optional[float]] = [None, None, None, None]
+        self._clue_applied: set = set()
         self.accountant = BehaviorAccountant()
 
     def reset(self) -> None:
         self.state = MatchState()
         self._last_revealed_count = 0
         self._last_thumb = None
+        self._last_right_thumb = None
+        self._last_status_thumb = None
+        self._last_board_thumb = None
         self.last_changed = True
         self._pending_players = None
         self._roster_slugs = ()
+        self._last_board_thumb = None
         self._venue_confirmed = False
         self.last_final_parse_ms = 0.0
         self._idle_since = None
+        self._seat_ready_since = [None, None, None, None]
+        self._clue_applied = set()
         self.accountant.reset()
         self.parser.reset_parser_caches()
 
@@ -1788,6 +2142,7 @@ class MatchStateTracker:
         if not keep_pending:
             self._pending_players = None
         self._roster_slugs = ()
+        self._last_board_thumb = None
 
     def set_manual_player(
         self, seat: int, *, slug: str, name: str, threat_level: str, archetype: str
@@ -1888,40 +2243,184 @@ class MatchStateTracker:
             )
         )
 
+    def _board_roi_changed(self, frame_bgr: np.ndarray) -> bool:
+        if frame_bgr.shape[0] == REF_H and frame_bgr.shape[1] == REF_W:
+            f720 = frame_bgr
+        else:
+            f720 = self.parser._f720(frame_bgr)
+        board_roi = f720[95:610, 155:765]
+        if board_roi.size == 0:
+            return True
+        gray = cv2.cvtColor(board_roi, cv2.COLOR_BGR2GRAY)
+        thumb = cv2.resize(gray, (96, 80), interpolation=cv2.INTER_AREA).astype(
+            np.float32
+        )
+        if self._last_board_thumb is None:
+            self._last_board_thumb = thumb
+            return True
+        diff = cv2.absdiff(thumb, self._last_board_thumb)
+        if float(np.mean(diff)) >= 1.8 or float(np.percentile(diff, 95)) >= 8.0:
+            self._last_board_thumb = thumb
+            return True
+        return False
+
     def _frame_changed(self, frame_bgr: np.ndarray) -> bool:
         if frame_bgr.shape[0] == REF_H and frame_bgr.shape[1] == REF_W:
             f720 = frame_bgr
         else:
             f720 = self.parser._f720(frame_bgr)
-        roi = f720[75:640, 170:1005].copy()
+        roi = f720[75:640, 50:1200].copy()
         thumb = cv2.resize(roi, (64, 36), interpolation=cv2.INTER_AREA).astype(
             np.float32
         )
+        # The right rail carries the clue cards, bid badges and the economy
+        # strip; small price/badge updates rarely move the 64x36 whole-board
+        # thumb past its threshold, so track it separately.
+        track_right = (self.state.phase or "") in (
+            "线索购买",
+            "线索拍卖",
+            "抢拍阶段",
+            "",
+        )
+        right_thumb: Optional[np.ndarray] = None
+        if track_right:
+            right_roi = f720[95:585, 770:1190]
+            if right_roi.size:
+                right_thumb = cv2.resize(
+                    right_roi, (48, 48), interpolation=cv2.INTER_AREA
+                ).astype(np.float32)
+        status_roi = f720[95:500, 110:152]
+        status_thumb: Optional[np.ndarray] = None
+        if status_roi.size:
+            status_thumb = cv2.resize(
+                status_roi, (16, 48), interpolation=cv2.INTER_AREA
+            ).astype(np.float32)
+
         if self._last_thumb is None:
-            self._last_thumb = thumb
+            self._store_thumbs(thumb, right_thumb, status_thumb)
             return True
+
         diff_map = np.abs(thumb - self._last_thumb)
         diff = float(diff_map.mean())
         changed_area = float((diff_map > 8.0).mean())
-        if diff < 1.2 or changed_area < 0.02:
+        main_changed = diff >= 1.2 and changed_area >= 0.02
+
+        right_changed = False
+        if right_thumb is not None:
+            if self._last_right_thumb is None:
+                right_changed = True
+            else:
+                sub_map = np.abs(right_thumb - self._last_right_thumb)
+                sub_diff = float(sub_map.mean())
+                sub_changed_area = float((sub_map > 8.0).mean())
+                right_changed = sub_diff >= 1.0 or sub_changed_area >= 0.008
+
+        status_changed = False
+        if status_thumb is not None:
+            if self._last_status_thumb is None:
+                status_changed = True
+            else:
+                status_changed = (
+                    float(np.abs(status_thumb - self._last_status_thumb).mean()) >= 2.0
+                )
+
+        if not (main_changed or right_changed or status_changed):
             return False
-        self._last_thumb = thumb
+        self._store_thumbs(thumb, right_thumb, status_thumb)
         return True
 
+    def _store_thumbs(
+        self,
+        thumb: Optional[np.ndarray],
+        right_thumb: Optional[np.ndarray],
+        status_thumb: Optional[np.ndarray],
+    ) -> None:
+        self._last_thumb = thumb
+        self._last_right_thumb = right_thumb
+        self._last_status_thumb = status_thumb
+
+    def _refresh_player_head(self, frame_bgr: np.ndarray, now: float) -> None:
+        """Read the 1P seat checks and account balance from the header."""
+        try:
+            self.state.seat_ready = self.parser.parse_seat_ready(frame_bgr)
+            for index, ready in enumerate(self.state.seat_ready):
+                if ready and self._seat_ready_since[index] is None:
+                    self._seat_ready_since[index] = now
+                elif not ready:
+                    self._seat_ready_since[index] = None
+            self.state.seat_ready_elapsed_sec = [
+                (now - since) if since is not None else None
+                for since in self._seat_ready_since
+            ]
+        except Exception:
+            pass
+        try:
+            balance = self.parser.parse_balance(frame_bgr)
+            if balance is not None:
+                self.state.player_balance = balance
+        except Exception:
+            pass
+
+    def _apply_purchased_clues(self, offers: Iterable[ClueOffer]) -> None:
+        """Re-apply card text once a buy/auction card is actually ours."""
+        for offer in offers:
+            if not offer.purchased:
+                continue
+            # A sold auction card is not necessarily ours: the green check can
+            # sit on an opponent's win.  Never import their clue text.
+            if offer.offer_type == "auction" and offer.current_bidder_seat not in (
+                None,
+                1,
+            ):
+                continue
+            key = (
+                int(self.state.round_num or 0),
+                str(offer.offer_type),
+                int(offer.card_index),
+            )
+            if key in self._clue_applied:
+                continue
+            text = (offer.text or "").strip()
+            if not text:
+                continue
+            applied = getattr(self.parser, "apply_clue_text", None)
+            if callable(applied):
+                applied(text, self.state.clues)
+                self._clue_applied.add(key)
+
     def _sync_behavior(
-        self, phase: str, offers: Optional[List[ClueOffer]] = None
+        self,
+        phase: str,
+        offers: Optional[List[ClueOffer]] = None,
+        snipe_seat: Optional[int] = None,
     ) -> None:
         seat_chars: List[Optional[str]] = [None, None, None, None]
         for player in self.state.players:
             if 1 <= int(player.seat) <= 4:
                 seat_chars[int(player.seat) - 1] = player.character_slug
-        self.accountant.observe(
-            round_num=int(self.state.round_num or 0),
-            phase=phase or self.state.phase or "",
-            offers=offers or [],
-            sunk_cost=int(self.state.sunk_cost or 0),
-            seat_characters=seat_chars,
+        kwargs: Dict[str, object] = {
+            "round_num": int(self.state.round_num or 0),
+            "phase": phase or self.state.phase or "",
+            "offers": offers or [],
+            "sunk_cost": int(self.state.sunk_cost or 0),
+            "seat_characters": seat_chars,
+        }
+        extra = {
+            "snipe_seat": snipe_seat,
+            "final_bid_state": self.state.final_bid_state,
+            "venue": self.state.venue or "",
+        }
+        try:
+            params = inspect.signature(self.accountant.observe).parameters
+        except (TypeError, ValueError):
+            params = {}
+        accepts_extra = any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
         )
+        for name, value in extra.items():
+            if accepts_extra or name in params:
+                kwargs[name] = value
+        self.accountant.observe(**kwargs)  # type: ignore[arg-type]
         self.state.events = list(self.accountant.events)
         self.state.behavior = self.accountant.behavior_rows()
 
@@ -1991,7 +2490,25 @@ class MatchStateTracker:
         except Exception:
             pass
         try:
-            self._sync_behavior(self.state.phase or "", [])
+            self._refresh_player_head(frame_bgr, now)
+        except Exception:
+            pass
+        try:
+            snipe_seat = None
+            if int(self.state.round_num or 0) >= 2 and (self.state.phase or "") in (
+                "线索购买",
+                "抢拍阶段",
+                "公共线索",
+                "最终拍卖",
+                "出价阶段",
+            ):
+                snipe_seat = self.parser.parse_snipe_seat(
+                    frame_bgr, int(self.state.round_num or 0), self.state.phase or ""
+                )
+        except Exception:
+            snipe_seat = None
+        try:
+            self._sync_behavior(self.state.phase or "", [], snipe_seat=snipe_seat)
         except Exception:
             pass
         self.state.last_updated = now
@@ -2086,6 +2603,7 @@ class MatchStateTracker:
             if entering:
                 self.state.players = []
                 self._roster_slugs = ()
+                self._last_board_thumb = None
                 self._pending_players = None
                 invalidate = getattr(self.parser, "invalidate_hud_cache", None)
                 if callable(invalidate):
@@ -2121,6 +2639,9 @@ class MatchStateTracker:
             self.state.round_offers = []
             self.state.final_bid_state = None
             self._last_revealed_count = 0
+            self._last_board_thumb = None
+            self.parser.reset_offer_timer_history()
+            self._clue_applied.clear()
         if phase and phase not in ("最终拍卖", "出价阶段") and round_num < 5:
             self.state.final_bid_state = None
         try:
@@ -2135,6 +2656,7 @@ class MatchStateTracker:
                 offers = self.parser.parse_round_offers(frame_bgr, offer_type)
                 if offers:
                     self.state.round_offers = offers
+                    self._apply_purchased_clues(offers)
                     if not self._venue_confirmed:
                         inferred = infer_venue_from_offers(offers, self.parser.roi)
                         if inferred:
@@ -2156,18 +2678,21 @@ class MatchStateTracker:
             except Exception:
                 pass
         if screen_type == "board" and self.parser.is_board_complete(frame_bgr):
-            board_items = self.parser.parse_board(frame_bgr)
-            if len(board_items) >= max(0, self._last_revealed_count - 2):
-                self.state.parse_confidence = "high"
-                self.state.parse_warnings = []
-                self.state.dropped_blobs = 0
-                self.state.dropped_blob_details = []
-                self.state.suspect_items = 0
-                self.state.board_items = board_items
-                self._last_revealed_count = len(board_items)
-                apply_parse_gate(
-                    self.state, evaluate_parse_gate_impl(board_items, self.state.clues)
-                )
+            board_changed = self._board_roi_changed(frame_bgr)
+            if (not self.state.board_items) or board_changed:
+                board_items = self.parser.parse_board(frame_bgr)
+                if len(board_items) >= max(0, self._last_revealed_count - 2):
+                    self.state.parse_confidence = "high"
+                    self.state.parse_warnings = []
+                    self.state.dropped_blobs = 0
+                    self.state.dropped_blob_details = []
+                    self.state.suspect_items = 0
+                    self.state.board_items = board_items
+                    self._last_revealed_count = len(board_items)
+                    apply_parse_gate(
+                        self.state,
+                        evaluate_parse_gate_impl(board_items, self.state.clues),
+                    )
             try:
                 sunk = self.parser.parse_sunk_cost(frame_bgr)
                 if sunk > 0:
@@ -2197,12 +2722,30 @@ class MatchStateTracker:
                 frame_bgr, self.state.clues, (870, 150, 1180, 320)
             )
         try:
+            self._refresh_player_head(frame_bgr, now)
+        except Exception:
+            pass
+        try:
             tracked = (
                 self.state.round_offers
                 if phase in ("线索购买", "线索拍卖", "抢拍阶段")
                 else []
             )
-            self._sync_behavior(phase or "", tracked)
+            snipe_seat: Optional[int] = None
+            if int(self.state.round_num or 0) >= 2 and phase in (
+                "线索购买",
+                "抢拍阶段",
+                "公共线索",
+                "最终拍卖",
+                "出价阶段",
+            ):
+                try:
+                    snipe_seat = self.parser.parse_snipe_seat(
+                        frame_bgr, int(self.state.round_num or 0), phase or ""
+                    )
+                except Exception:
+                    snipe_seat = None
+            self._sync_behavior(phase or "", tracked, snipe_seat=snipe_seat)
         except Exception:
             pass
         self.state.last_updated = now

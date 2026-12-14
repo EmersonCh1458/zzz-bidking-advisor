@@ -49,6 +49,46 @@ OBSERVED_MODE_CELLS = 110
 MAX_ITEM_CELLS = 12
 LOG_WEIGHT_FLOOR = -30.0
 
+# Immutable zero templates; per-sample accumulators are ``.copy()`` of these
+# instead of rebuilding seven dictionaries inside the Monte-Carlo loop.
+_QUALITY_VALUE_ZERO: Dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
+_QUALITY_COUNT_ZERO: Dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
+_CATEGORY_VALUE_ZERO: Dict[int, float] = {
+    1: 0.0,
+    2: 0.0,
+    3: 0.0,
+    4: 0.0,
+    5: 0.0,
+    6: 0.0,
+}
+_CATEGORY_COUNT_ZERO: Dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0}
+
+
+def _accumulate_item(
+    item: Collectible,
+    q_val: Dict[int, float],
+    q_cnt: Dict[int, int],
+    q_cells: Dict[int, int],
+    c_val: Dict[int, float],
+    c_cnt: Dict[int, int],
+    c_cells: Dict[int, int],
+    sz_cnt: Dict[int, int],
+    sz_cells: Dict[int, int],
+    size_values: Dict[int, List[float]],
+) -> None:
+    """Fold one drawn item into a sample's quality/category/size totals."""
+    q_val[item.quality] += item.value
+    q_cnt[item.quality] += 1
+    q_cells[item.quality] += item.occupied_cells
+    c_val[item.category_id] += item.value
+    c_cnt[item.category_id] += 1
+    c_cells[item.category_id] += item.occupied_cells
+    sz_cnt[item.occupied_cells] = sz_cnt.get(item.occupied_cells, 0) + 1
+    sz_cells[item.occupied_cells] = (
+        sz_cells.get(item.occupied_cells, 0) + item.occupied_cells
+    )
+    size_values.setdefault(item.occupied_cells, []).append(item.value)
+
 
 def is_transient_prediction_drop(
     previous: Optional[PredictionResult],
@@ -848,66 +888,72 @@ class AuctionPredictor:
             for it in universe
         )
 
+        # Pre-build the solid occupancy once; only dashed anchors need a fresh
+        # copy per sample, and a board with no dashed anchor needs no check.
+        solid_placement = np.zeros((BOARD_ROWS, BOARD_COLS), dtype=bool)
+        for bi in board_items:
+            if bi.has_outline:
+                solid_placement[bi.r0 : bi.r1 + 1, bi.c0 : bi.c1 + 1] = True
+        has_dashed = any(not plan.board.has_outline for plan in plans)
+        plan_candidates = [plan.candidates for plan in plans]
+        size_zero = {sz: 0 for sz in clues.by_cell_size}
+
         ref_max_applied = False
         for sample in range(n_sim):
             target_box = int(target_boxes[sample])
             sim_box[sample] = target_box
 
-            q_val: Dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
-            q_cnt: Dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
-            q_cells: Dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
-            c_val: Dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0}
-            c_cnt: Dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0}
-            c_cells: Dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0}
-            sz_cnt: Dict[int, int] = {sz: 0 for sz in clues.by_cell_size}
-            sz_cells: Dict[int, int] = {sz: 0 for sz in clues.by_cell_size}
+            q_val: Dict[int, float] = _QUALITY_VALUE_ZERO.copy()
+            q_cnt: Dict[int, int] = _QUALITY_COUNT_ZERO.copy()
+            q_cells: Dict[int, int] = _QUALITY_COUNT_ZERO.copy()
+            c_val: Dict[int, float] = _CATEGORY_VALUE_ZERO.copy()
+            c_cnt: Dict[int, int] = _CATEGORY_COUNT_ZERO.copy()
+            c_cells: Dict[int, int] = _CATEGORY_COUNT_ZERO.copy()
+            sz_cnt: Dict[int, int] = size_zero.copy()
+            sz_cells: Dict[int, int] = size_zero.copy()
             size_values: Dict[int, List[float]] = {}
 
             drawn = [
-                plan.candidates[int(indices[sample])]
-                for plan, indices in zip(plans, sampled_indices)
+                candidates[int(indices[sample])]
+                for candidates, indices in zip(plan_candidates, sampled_indices)
             ]
-
-            def record(item: Collectible) -> None:
-                q_val[item.quality] += item.value
-                q_cnt[item.quality] += 1
-                q_cells[item.quality] += item.occupied_cells
-                c_val[item.category_id] += item.value
-                c_cnt[item.category_id] += 1
-                c_cells[item.category_id] += item.occupied_cells
-                sz_cnt[item.occupied_cells] = sz_cnt.get(item.occupied_cells, 0) + 1
-                sz_cells[item.occupied_cells] = (
-                    sz_cells.get(item.occupied_cells, 0) + item.occupied_cells
-                )
-                size_values.setdefault(item.occupied_cells, []).append(item.value)
 
             known_value = 0.0
             known_cells = 0
             for item in drawn:
                 known_value += item.value
                 known_cells += item.occupied_cells
-                record(item)
+                _accumulate_item(
+                    item,
+                    q_val,
+                    q_cnt,
+                    q_cells,
+                    c_val,
+                    c_cnt,
+                    c_cells,
+                    sz_cnt,
+                    sz_cells,
+                    size_values,
+                )
 
             # Dashed items are top-left anchors: their multi-cell bodies must
             # not overlap one another or a solid rectangle.
-            placement = np.zeros((BOARD_ROWS, BOARD_COLS), dtype=bool)
-            for bi in board_items:
-                if bi.has_outline:
-                    placement[bi.r0 : bi.r1 + 1, bi.c0 : bi.c1 + 1] = True
-            for plan, item in zip(plans, drawn):
-                bi = plan.board
-                if bi.has_outline:
+            if has_dashed:
+                placement = solid_placement.copy()
+                for plan, item in zip(plans, drawn):
+                    bi = plan.board
+                    if bi.has_outline:
+                        continue
+                    r_end, c_end = bi.r0 + item.rows, bi.c0 + item.cols
+                    if r_end > BOARD_ROWS or c_end > BOARD_COLS:
+                        valid_layout[sample] = False
+                        break
+                    if placement[bi.r0 : r_end, bi.c0 : c_end].any():
+                        valid_layout[sample] = False
+                        break
+                    placement[bi.r0 : r_end, bi.c0 : c_end] = True
+                if not valid_layout[sample]:
                     continue
-                r_end, c_end = bi.r0 + item.rows, bi.c0 + item.cols
-                if r_end > BOARD_ROWS or c_end > BOARD_COLS:
-                    valid_layout[sample] = False
-                    break
-                if placement[bi.r0 : r_end, bi.c0 : c_end].any():
-                    valid_layout[sample] = False
-                    break
-                placement[bi.r0 : r_end, bi.c0 : c_end] = True
-            if not valid_layout[sample]:
-                continue
 
             sampled_known_value = known_value
             remaining_cells = max(0, target_box - known_cells)
@@ -950,7 +996,18 @@ class AuctionPredictor:
                     chosen = self._py_rng.choice(options)
                 for item in chosen:
                     drawn.append(item)
-                    record(item)
+                    _accumulate_item(
+                        item,
+                        q_val,
+                        q_cnt,
+                        q_cells,
+                        c_val,
+                        c_cnt,
+                        c_cells,
+                        sz_cnt,
+                        sz_cells,
+                        size_values,
+                    )
                     unknown_value += item.value
                     remaining_cells -= item.occupied_cells
                 completed.add(key)
@@ -992,7 +1049,18 @@ class AuctionPredictor:
                         count,
                         exact_cells=row.total_cells is not None,
                     ):
-                        record(item)
+                        _accumulate_item(
+                            item,
+                            q_val,
+                            q_cnt,
+                            q_cells,
+                            c_val,
+                            c_cnt,
+                            c_cells,
+                            sz_cnt,
+                            sz_cells,
+                            size_values,
+                        )
                         unknown_value += item.value
                         remaining_cells -= item.occupied_cells
 
@@ -1016,7 +1084,18 @@ class AuctionPredictor:
                     count,
                     exact_cells=row.total_cells is not None,
                 ):
-                    record(item)
+                    _accumulate_item(
+                        item,
+                        q_val,
+                        q_cnt,
+                        q_cells,
+                        c_val,
+                        c_cnt,
+                        c_cells,
+                        sz_cnt,
+                        sz_cells,
+                        size_values,
+                    )
                     unknown_value += item.value
                     remaining_cells -= item.occupied_cells
 
@@ -1024,7 +1103,18 @@ class AuctionPredictor:
             if clues.total_items is not None:
                 remaining_count = max(0, clues.total_items - sum(q_cnt.values()))
             for item in pools.free.draw(self._py_rng, remaining_cells, remaining_count):
-                record(item)
+                _accumulate_item(
+                    item,
+                    q_val,
+                    q_cnt,
+                    q_cells,
+                    c_val,
+                    c_cnt,
+                    c_cells,
+                    sz_cnt,
+                    sz_cells,
+                    size_values,
+                )
                 unknown_value += item.value
                 remaining_cells -= item.occupied_cells
 
