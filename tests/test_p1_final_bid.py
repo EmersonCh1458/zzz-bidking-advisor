@@ -35,8 +35,8 @@ def make_prediction(total: float = 2_000_000) -> PredictionResult:
         p75=total * 1.2,
         p90=total * 1.4,
         known_expected=total * 0.6,
-        known_min=0,
-        known_max=0,
+        known_min=int(total * 0.2),
+        known_max=int(total * 0.6),
         unknown_expected=total * 0.4,
         estimated_total_cells=110,
         revealed_cells=10,
@@ -276,6 +276,49 @@ class FinalPanelRankingTests(unittest.TestCase):
         self.assertIsNone(state.must_raise)
         self.assertEqual(state.step_options, [])
         self.assertFalse(state.is_leading)
+
+
+class LowFloorGuardTests(unittest.TestCase):
+    """P0: <5% known-floor ratio + >3x S2 overestimate must hard-stop chasing."""
+
+    def setUp(self):
+        self.econ = load_venue_economics("fuhao")
+
+    def _state(self):
+        return make_state(
+            rankings=[
+                row(1, "2P", 1_000_000),
+                row(2, "我", 600_000, is_self=True),
+            ],
+            my_bid=600_000,
+        )
+
+    def test_low_known_floor_and_extreme_overestimate_forces_abandon(self):
+        prediction = make_prediction(4_000_000).model_copy(
+            update={"known_min": 100_000}
+        )
+        plan = plan_final_bid(prediction, self._state(), self.econ)
+        self.assertEqual(plan.action, "abandon")
+        self.assertEqual(plan.target_bid, 600_000)
+        self.assertEqual(plan.increment, 0)
+        self.assertIn("风控硬护栏", plan.reason)
+        self.assertIn("禁止盲目跟拍", plan.reason)
+        self.assertIn("风控警示", plan.instruction)
+        self.assertGreaterEqual(plan.expected_dividend, 0.0)
+
+    def test_exact_five_percent_ratio_is_not_guarded(self):
+        prediction = make_prediction(4_000_000).model_copy(
+            update={"known_min": 200_000}
+        )
+        plan = plan_final_bid(prediction, self._state(), self.econ)
+        self.assertNotIn("风控硬护栏", plan.reason)
+        self.assertEqual(plan.action, "raise")
+
+    def test_guard_requires_ev_over_three_times_anchor(self):
+        prediction = make_prediction(2_500_000).model_copy(update={"known_min": 10_000})
+        plan = plan_final_bid(prediction, self._state(), self.econ)
+        self.assertNotIn("风控硬护栏", plan.reason)
+        self.assertEqual(plan.action, "raise")
 
 
 if __name__ == "__main__":

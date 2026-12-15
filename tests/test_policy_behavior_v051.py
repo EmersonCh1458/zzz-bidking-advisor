@@ -30,8 +30,8 @@ def _pred(total: float = 2_000_000.0) -> PredictionResult:
         p75=total * 1.2,
         p90=total * 1.4,
         known_expected=total * 0.4,
-        known_min=0,
-        known_max=0,
+        known_min=int(total * 0.2),
+        known_max=int(total * 0.5),
         unknown_expected=total * 0.6,
         estimated_total_cells=108,
         revealed_cells=10,
@@ -170,7 +170,9 @@ class BehaviorParityTests(unittest.TestCase):
             rankings=[
                 BidRanking(rank=1, player="2P", bid=1_250_000, player_verified=True),
                 BidRanking(rank=2, player="3P", bid=750_000, player_verified=True),
-                BidRanking(rank=3, player="我", bid=500_000, is_self=True, player_verified=True),
+                BidRanking(
+                    rank=3, player="我", bid=500_000, is_self=True, player_verified=True
+                ),
             ],
             my_bid=500_000,
         )
@@ -183,8 +185,56 @@ class BehaviorParityTests(unittest.TestCase):
             final_bid_state=final_state,
             venue="xingui",
         )
-        final_events = [e for e in acc.events if e.event_type == "final_bid" and not e.is_self]
-        self.assertEqual({e.seat: e.target_bid for e in final_events}, {2: 1_250_000, 3: 750_000})
+        final_events = [
+            e for e in acc.events if e.event_type == "final_bid" and not e.is_self
+        ]
+        self.assertEqual(
+            {e.seat: e.target_bid for e in final_events}, {2: 1_250_000, 3: 750_000}
+        )
+        self_events = [
+            e for e in acc.events if e.event_type == "final_bid" and e.is_self
+        ]
+        self.assertEqual({e.seat: e.target_bid for e in self_events}, {1: 500_000})
+
+    def test_snipe_crown_is_recorded_only_once_per_match(self) -> None:
+        acc = BehaviorAccountant()
+        chars = ["wanzhou", "kafka", "nangongyu", "yeshunguang"]
+        acc.observe(
+            round_num=2,
+            phase="线索购买",
+            offers=[],
+            sunk_cost=0,
+            seat_characters=chars,
+            snipe_seat=4,
+            venue="xingui",
+        )
+        # A cross-round re-read (different seat/round) must not double-book the
+        # globally unique 👑 snipe.
+        acc.observe(
+            round_num=3,
+            phase="抢拍阶段",
+            offers=[],
+            sunk_cost=0,
+            seat_characters=chars,
+            snipe_seat=2,
+            venue="xingui",
+        )
+        acc.observe(
+            round_num=5,
+            phase="最终拍卖",
+            offers=[],
+            sunk_cost=0,
+            seat_characters=chars,
+            snipe_seat=4,
+            venue="xingui",
+        )
+        events = [e for e in acc.events if e.event_type == "snipe_rush"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].seat, 4)
+        self.assertEqual(events[0].round_num, 2)
+        by_seat = {r.seat: r for r in acc.behavior_rows()}
+        self.assertEqual(by_seat[4].sniped_rounds, [2])
+        self.assertEqual(by_seat[2].sniped_rounds, [])
 
 
 class PolicyZeroBidDividendTests(unittest.TestCase):
@@ -194,7 +244,9 @@ class PolicyZeroBidDividendTests(unittest.TestCase):
             venue="fuhao",
             sunk_cost=50_000,
             final_bid_state=FinalBidState(
-                rankings=[BidRanking(rank=1, player="2P", bid=1_100_000, player_verified=True)],
+                rankings=[
+                    BidRanking(rank=1, player="2P", bid=1_100_000, player_verified=True)
+                ],
                 my_bid=0,
                 min_bid=600_000,
                 remaining_bids=5,
@@ -211,7 +263,9 @@ class PolicyZeroBidDividendTests(unittest.TestCase):
             venue="fuhao",
             sunk_cost=50_000,
             final_bid_state=FinalBidState(
-                rankings=[BidRanking(rank=1, player="2P", bid=4_100_000, player_verified=True)],
+                rankings=[
+                    BidRanking(rank=1, player="2P", bid=4_100_000, player_verified=True)
+                ],
                 my_bid=0,
                 min_bid=600_000,
                 remaining_bids=5,

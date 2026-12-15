@@ -523,6 +523,13 @@ def should_snipe(
 S1_CONFIDENCE_THRESHOLD = 0.85
 S1_AMBIGUOUS_LOW = 0.45
 S1_AMBIGUOUS_HIGH = 0.55
+S1_AMBIGUOUS_CARD_MARGIN = 0.08
+
+# Hard guard against a severe S2 overestimate: when the known lower bound is
+# below 5% of E[V] while E[V] towers more than 3x over the live leader/minimum,
+# chasing the bid is blind.  Mirrors the PPG low-floor guard.
+LOW_FLOOR_GUARD_RATIO = 0.05
+LOW_FLOOR_OVERESTIMATE_MULT = 3.0
 
 
 @dataclass(frozen=True)
@@ -595,10 +602,21 @@ def resolve_system_route(
             confidence=confidence,
         )
 
-    card_probs = tuple(getattr(jev_result, "card_positive_prob", ()) or ())
+    card_probs = tuple(
+        float(p) for p in (getattr(jev_result, "card_positive_prob", ()) or ())
+    )
     ambiguous = bool(getattr(jev_result, "is_ambiguous", False))
-    if any(S1_AMBIGUOUS_LOW <= float(p) <= S1_AMBIGUOUS_HIGH for p in card_probs):
-        ambiguous = True
+    if card_probs:
+        ordered_cards = sorted(card_probs, reverse=True)
+        top_card = ordered_cards[0]
+        card_margin = (
+            ordered_cards[0] - ordered_cards[1] if len(ordered_cards) > 1 else 0.0
+        )
+        if (
+            S1_AMBIGUOUS_LOW <= top_card <= S1_AMBIGUOUS_HIGH
+            and card_margin < S1_AMBIGUOUS_CARD_MARGIN
+        ):
+            ambiguous = True
     if ambiguous:
         return SystemRoute(
             "S2",
@@ -1213,12 +1231,53 @@ def plan_final_bid(
             (),
         )
 
+    has_placed_final_bid = current > 0
+
+    # Hard S2 overestimate guard: a <5% known-floor ratio combined with an E[V]
+    # more than 3x the live leader/minimum must never drive blind chasing.
+    known_min = float(prediction.known_min or 0.0)
+    low_floor_ratio = known_min / predicted if predicted > 0 else 1.0
+    low_floor_anchor = max(leader_bid, minimum)
+    if (
+        predicted > 0
+        and low_floor_ratio < LOW_FLOOR_GUARD_RATIO
+        and predicted > LOW_FLOOR_OVERESTIMATE_MULT * low_floor_anchor
+    ):
+        leader_all_in = int(state.sunk_cost) + int(economics.entry_fee) + leader_bid
+        div = (
+            expected_dividend(prediction, leader_all_in)
+            if has_placed_final_bid
+            else 0.0
+        )
+        reason = (
+            f"风控硬护栏触发：已知保底 {known_min:,.0f} 仅占 E[V] {predicted:,.0f} 的 "
+            f"{low_floor_ratio * 100:.1f}%（< {LOW_FLOOR_GUARD_RATIO * 100:.0f}%），"
+            f"且 E[V] 超过当前门槛 {low_floor_anchor:,} 的 "
+            f"{LOW_FLOOR_OVERESTIMATE_MULT:.1f} 倍，疑似 S2 严重高估；"
+            f"禁止盲目跟拍/加价，转为放弃"
+            f"{'（可吃 25% 分红 ' + format(div, ',.0f') + '）' if has_placed_final_bid else '（未出价分红为 0）'}"
+            f"{risk_note}{note_text}"
+        )
+        return FinalBidPlan(
+            "abandon",
+            current,
+            0,
+            remaining,
+            max_bids,
+            ev,
+            div,
+            incremental_win_value([predicted], current),
+            leader_all_in,
+            reason,
+            "风控警示：保底比 <5% 且 E[V] 疑似严重高估，放弃加价避免高位接盘",
+            (),
+        )
+
     # Chasing the lead above the predictive distribution destroys the 25%
     # dividend for nothing; use the wider of E[V]×1.25 and P90 so a high-variance
     # box is not abandoned just because its mean is low.
     ceiling_rate = float(opponent_style.get("ceiling_rate", 1.25) or 1.25)
     chase_ceiling = max(predicted * ceiling_rate, float(prediction.p90 or 0.0))
-    has_placed_final_bid = current > 0
     if min_to_lead > 0 and min_to_lead > chase_ceiling:
         leader_all_in = int(state.sunk_cost) + int(economics.entry_fee) + leader_bid
         div = (
