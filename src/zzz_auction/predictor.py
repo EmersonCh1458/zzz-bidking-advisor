@@ -257,6 +257,30 @@ class AuctionPredictor:
         return clues.model_copy(update={"total_items": None})
 
     @staticmethod
+    def _sanitize_reference_bounds(
+        clues: AggregateClues, notes: List[str]
+    ) -> AggregateClues:
+        """Ignore a contradictory reference range instead of lifting on a bad floor."""
+        ref_min = clues.ref_min
+        ref_max = clues.ref_max
+        if ref_min is None and ref_max is None:
+            return clues
+        negative = (ref_min is not None and ref_min < 0) or (
+            ref_max is not None and ref_max < 0
+        )
+        reversed_pair = (
+            ref_min is not None and ref_max is not None and ref_min > ref_max
+        )
+        if not negative and not reversed_pair:
+            return clues
+        if reversed_pair:
+            reason = f"下限 {ref_min:,} 高于上限 {ref_max:,}"
+        else:
+            reason = "下限或上限为负值"
+        notes.append(f"游戏整盒参考区间异常（{reason}），已忽略该参考区间")
+        return clues.model_copy(update={"ref_min": None, "ref_max": None})
+
+    @staticmethod
     def _box_cell_bounds(
         board_items: List[BoardItem],
         clues: AggregateClues,
@@ -756,6 +780,7 @@ class AuctionPredictor:
         notes: List[str] = []
         board_items = self._usable_board_items(state.board_items, drop_dashed, notes)
         clues = self._sanitize_total_items(state.clues, board_items, notes)
+        clues = self._sanitize_reference_bounds(clues, notes)
 
         character_constraints: Optional[CharacterConstraints] = None
         try:

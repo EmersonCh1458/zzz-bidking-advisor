@@ -4,9 +4,7 @@
   "scale_1080p": 1.5,
   "board_grid": {
     "cols": 12,
-    "rows": 10,
-    "x_range": [177.5, 718.5],
-    "y_range": [157.5, 609.5]
+    "rows": 10
   },
   "venues": {
     "dazhong": {
@@ -54,10 +52,6 @@
       "phase_label": [675, 22, 815, 58],
       "balance": [1052, 22, 1178, 58]
     },
-    "ref_estimate": {
-      "full_box": [250, 70, 650, 160],
-      "value_patch": [300, 108, 600, 144]
-    },
     "left_players": {
       "avatars": [
         [55, 100, 143, 188],
@@ -85,11 +79,6 @@
         [775, 445, 1185, 575]
       ],
       "public_clue_text": [870, 150, 1180, 320]
-    },
-    "clue_drawer": {
-      "tabs": [700, 105, 1210, 165],
-      "table_panel": [700, 155, 1210, 650],
-      "log_panel": [710, 100, 1210, 620]
     },
     "final_auction": {
       "ranks": [

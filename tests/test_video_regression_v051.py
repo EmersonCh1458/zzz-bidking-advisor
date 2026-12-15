@@ -103,6 +103,16 @@ class RecordingFrameTests(unittest.TestCase):
         self.assertEqual(first, 4)
         self.assertEqual(first, second)
 
+    def test_early_bid_cost_and_trait_badge_keyframes(self) -> None:
+        self.assertEqual(
+            self.parser.parse_early_bid_cost(_frame("seat_ready.png")), 150_000
+        )
+        self.assertEqual(
+            self.parser.parse_early_bid_cost(_frame("match3_r1_card3_15600.png")), 0
+        )
+        self.assertIsNone(self.parser.parse_early_bid_cost(_frame("final_ranks.png")))
+        self.assertEqual(self.parser.parse_p1_trait_badge(_frame("seat_ready.png")), "")
+
 
 class SettlementConfigTests(unittest.TestCase):
     def _engine(self) -> AppEngine:

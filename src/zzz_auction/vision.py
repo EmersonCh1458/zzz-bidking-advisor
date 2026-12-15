@@ -106,10 +106,22 @@ from .sprite_matcher import (
     match_sprite as _match_sprite,
     match_sprite_template as _match_sprite_template,
 )
+from .throttle_log import log_throttled
 from .yolo_locator import ViewportTransform, YoloLocator
 
 AVATAR_MIN_SCORE = {"confirm": 0.65, "left": 0.68}
 AVATAR_WEAK_SCORE = 0.65
+
+
+def _log_vision_failure(key: str, exc: BaseException, *, level: str = "WARN") -> None:
+    """Log a hot-path vision failure with per-key rate limiting."""
+    log_throttled(
+        "VISION",
+        f"vision.{key}",
+        f"{key} 失败: {type(exc).__name__}: {exc}",
+        level=level,
+    )
+
 
 DATA_DIR = resource_root() / "data"
 DEFAULT_TEMPLATE_DIR = DATA_DIR / "templates"
@@ -181,11 +193,13 @@ class BoardVisionParser(BoardGridMixin):
         )
         try:
             self.characters: Dict[str, CharacterProfile] = load_characters()
-        except Exception:
+        except Exception as exc:
+            _log_vision_failure("parser.load_characters", exc)
             self.characters = {}
         try:
             threads = max(1, int(os.environ.get("ZZZ_OCR_THREADS", "4")))
-        except ValueError:
+        except ValueError as exc:
+            _log_vision_failure("parser.ocr_threads_env", exc, level="DEBUG")
             threads = 4
         self.ocr = RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=1)
         self.templates: Dict[int, np.ndarray] = {}
@@ -432,7 +446,8 @@ class BoardVisionParser(BoardGridMixin):
         ocr_ok = True
         try:
             result, _ = self.ocr(crop)
-        except Exception:
+        except Exception as exc:
+            _log_vision_failure("probe_hud_source.ocr", exc)
             result = None
             ocr_ok = False
         self._frame_ocr_ms += (time.perf_counter() - t0) * 1000.0
@@ -813,7 +828,8 @@ class BoardVisionParser(BoardGridMixin):
             return self._debrief_stabilizer.update(
                 parsed, expected_total=expected_total
             )
-        except Exception:
+        except Exception as exc:
+            _log_vision_failure("parser.debrief_ground_truth", exc)
             return None
 
     # ------------------------------------------------------------------
@@ -828,6 +844,103 @@ class BoardVisionParser(BoardGridMixin):
             "venue.header", frame_bgr, tuple(self.roi["rois"]["header"]["full_bar"])
         )
         return parse_venue_text(text)
+
+    def parse_p1_trait_badge(self, frame_bgr: np.ndarray) -> str:
+        """OCR the auxiliary 1P character/trait badge under the avatar rail.
+
+        This is a fallback signal only: the badge region is often empty on live
+        keyframes, in which case an empty string is returned and normal avatar
+        matching remains authoritative.
+        """
+        roi = (self.roi.get("rois", {}).get("left_players", {}) or {}).get(
+            "p1_trait_badge"
+        )
+        if not roi:
+            return ""
+        text = self._ocr_text_cached(
+            "p1.trait_badge",
+            frame_bgr,
+            tuple(int(v) for v in roi),
+            allow_det_fallback=False,
+            scale=2.0,
+        )
+        return re.sub(r"\s+", " ", str(text or "")).strip()
+
+    @staticmethod
+    def _normalize_badge_token(value: object) -> str:
+        return re.sub(r"[\s·•\-_/|:：,，.。]+", "", str(value or "")).lower()
+
+    def _resolve_trait_badge_character(
+        self,
+        text: str,
+        allowed_slugs: Optional[Iterable[str]] = None,
+    ) -> Optional[CharacterProfile]:
+        """Resolve badge text against known character names/skills/factions."""
+        cleaned = self._normalize_badge_token(text)
+        if len(cleaned) < 2:
+            return None
+        allowed = set(allowed_slugs) if allowed_slugs is not None else None
+        best_score = 0
+        best_profile: Optional[CharacterProfile] = None
+        ambiguous = False
+        for slug, profile in self.characters.items():
+            if allowed is not None and slug not in allowed:
+                continue
+            tokens = (
+                profile.name,
+                profile.short_name,
+                profile.skill_name,
+                profile.faction,
+                profile.archetype,
+            )
+            score = 0
+            for token in tokens:
+                norm = self._normalize_badge_token(token)
+                if len(norm) >= 2 and norm in cleaned:
+                    score = max(score, len(norm))
+            if score <= 0:
+                continue
+            if score > best_score:
+                best_score = score
+                best_profile = profile
+                ambiguous = False
+            elif score == best_score:
+                ambiguous = True
+        if best_profile is None or ambiguous:
+            return None
+        return best_profile
+
+    def _fill_slot_from_trait_badge(
+        self,
+        slot: PlayerSlot,
+        badge: str,
+        allowed_slugs: Optional[Iterable[str]] = None,
+    ) -> Optional[CharacterProfile]:
+        """Fill an unresolved seat from badge text without overriding a hit."""
+        if slot.character_slug:
+            return None
+        badge = str(badge or "").strip()
+        if not badge:
+            return None
+        slot.trait_badge = badge
+        profile = self._resolve_trait_badge_character(badge, allowed_slugs)
+        if profile is None:
+            return None
+        slot.character_slug = profile.slug
+        slot.character_name = profile.name
+        slot.threat_level = profile.threat_level
+        slot.archetype = profile.archetype
+        slot.warnings = [
+            warning
+            for warning in (slot.warnings or [])
+            if warning != "头像置信度不足，角色待确认"
+        ]
+        slot.warnings.append("1P 特质角标兜底识别")
+        if profile.slug == "fioni":
+            slot.warnings.append("R2~R4 抢拍威胁极高")
+        elif profile.threat_level in {"high", "very_high"}:
+            slot.warnings.append(f"威胁等级 {profile.threat_level}")
+        return profile
 
     def match_players(
         self,
@@ -870,6 +983,19 @@ class BoardVisionParser(BoardGridMixin):
                 player.warnings.append("R2~R4 抢拍威胁极高")
             elif player.threat_level in {"high", "very_high"}:
                 player.warnings.append(f"威胁等级 {player.threat_level}")
+        if prefer_left:
+            seat1 = next((player for player in players if int(player.seat) == 1), None)
+            if seat1 is not None and not seat1.character_slug:
+                try:
+                    badge = self.parse_p1_trait_badge(f720)
+                except Exception as exc:
+                    _log_vision_failure("match_players.p1_trait_badge", exc)
+                    badge = ""
+                seat1.trait_badge = badge
+                if badge:
+                    self._fill_slot_from_trait_badge(
+                        seat1, badge, allowed_slugs=allowed_slugs
+                    )
         return players
 
     # ------------------------------------------------------------------
@@ -1427,6 +1553,66 @@ class BoardVisionParser(BoardGridMixin):
         if "sunk_cost" not in probe:
             probe = self._probe_hud_source(frame_bgr)
         return int(probe.get("sunk_cost") or 0)
+
+    def parse_early_bid_cost(self, frame_bgr: np.ndarray) -> Optional[int]:
+        """Read the current round's early-bid (提前抢拍) button fee.
+
+        The button combines a coloured coin icon with white digits, which can
+        confuse OCR on some layouts/rounds (especially a lone ``0``).  A
+        connected-component glyph mask isolates the white digits and re-OCRs
+        them on a clean canvas.  Returns ``None`` only when no fee glyphs are
+        present (e.g. final auction/debrief), while a visible ``0`` returns 0.
+        """
+        roi = tuple(int(v) for v in self.roi["rois"]["economy"]["early_bid_cost"])
+        raw = self._ocr_text_nodet(frame_bgr, roi)
+        value = _parse_value(raw)
+        if value is not None:
+            return int(value)
+        f720 = self._f720(frame_bgr)
+        x0, y0, x1, y1 = roi
+        crop = f720[max(0, y0) : min(REF_H, y1), max(0, x0) : min(REF_W, x1)]
+        if crop.size == 0:
+            return None
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        mask = ((hsv[:, :, 1] < 90) & (hsv[:, :, 2] > 150)).astype(np.uint8) * 255
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        filtered = np.zeros_like(mask)
+        kept = 0
+        for idx in range(1, count):
+            gx, gy, gw, gh, area = (int(v) for v in stats[idx])
+            if 3 <= gw <= 16 and 10 <= gh <= 18 and area >= 30:
+                filtered[labels == idx] = 255
+                kept += 1
+        if kept == 0:
+            return None
+        canvas = cv2.bitwise_not(filtered)
+        canvas = cv2.copyMakeBorder(canvas, 8, 8, 8, 8, cv2.BORDER_CONSTANT, value=255)
+        canvas = cv2.resize(
+            canvas, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_NEAREST
+        )
+        canvas_bgr = cv2.cvtColor(canvas, cv2.COLOR_GRAY2BGR)
+        t0 = time.perf_counter()
+        self._frame_det_calls += 1
+        try:
+            result, _ = self.ocr(canvas_bgr)
+        except Exception as exc:
+            _log_vision_failure("parser.early_bid_cost_ocr", exc)
+            result = None
+        self._frame_ocr_ms += (time.perf_counter() - t0) * 1000.0
+        if result:
+            texts = [
+                str(item[1]).strip()
+                for item in result
+                if isinstance(item, (list, tuple))
+                and len(item) >= 3
+                and float(item[2]) >= 0.5
+            ]
+            value = _parse_value(" ".join(texts))
+            if value is not None:
+                return int(value)
+        # The clean glyph image must contain only digits; if recognition still
+        # failed, falling back to the parsed raw text would risk confusion.
+        return None
 
     def parse_countdown(self, frame_bgr: np.ndarray) -> Optional[float]:
         roi = tuple(self.roi["rois"]["header"]["countdown"])
@@ -2193,7 +2379,8 @@ class MatchStateTracker:
                 continue
             try:
                 profile = get_character(top.slug)
-            except KeyError:
+            except KeyError as exc:
+                _log_vision_failure("tracker.promote_weak_seat", exc, level="DEBUG")
                 continue
             player.character_slug = profile.slug
             player.character_name = profile.name
@@ -2352,14 +2539,28 @@ class MatchStateTracker:
                 (now - since) if since is not None else None
                 for since in self._seat_ready_since
             ]
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_vision_failure("tracker.seat_ready", exc)
         try:
             balance = self.parser.parse_balance(frame_bgr)
             if balance is not None:
                 self.state.player_balance = balance
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_vision_failure("tracker.balance", exc)
+        try:
+            seat1 = next((p for p in self.state.players if int(p.seat) == 1), None)
+            if seat1 is not None and seat1.character_slug:
+                self.state.p1_trait_badge = seat1.trait_badge
+            elif seat1 is not None:
+                badge = self.parser.parse_p1_trait_badge(frame_bgr)
+                self.state.p1_trait_badge = badge
+                seat1.trait_badge = badge
+                if badge:
+                    self.parser._fill_slot_from_trait_badge(
+                        seat1, badge, allowed_slugs=self._roster_slugs or None
+                    )
+        except Exception as exc:
+            _log_vision_failure("tracker.p1_trait_badge", exc)
 
     def _apply_purchased_clues(self, offers: Iterable[ClueOffer]) -> None:
         """Re-apply card text once a buy/auction card is actually ours."""
@@ -2412,7 +2613,8 @@ class MatchStateTracker:
         }
         try:
             params = inspect.signature(self.accountant.observe).parameters
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            _log_vision_failure("tracker.observe_signature", exc, level="DEBUG")
             params = {}
         accepts_extra = any(
             param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
@@ -2467,8 +2669,8 @@ class MatchStateTracker:
             countdown = self.parser.parse_countdown(frame_bgr)
             if countdown is not None:
                 self.state.countdown_sec = countdown
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_vision_failure("tracker.final_countdown", exc)
         try:
             t0 = time.perf_counter()
             final_state = self.parser.parse_final_bid_state(
@@ -2480,19 +2682,19 @@ class MatchStateTracker:
             self.last_final_parse_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             if final_state is not None:
                 self.state.final_bid_state = final_state
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_vision_failure("tracker.final_bid_state", exc)
         try:
             if self.state.sunk_cost <= 0:
                 sunk = self.parser.parse_sunk_cost(frame_bgr)
                 if sunk > 0:
                     self.state.sunk_cost = sunk
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_vision_failure("tracker.final_sunk_cost", exc)
         try:
             self._refresh_player_head(frame_bgr, now)
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_vision_failure("tracker.final_refresh_head", exc)
         try:
             snipe_seat = None
             if int(self.state.round_num or 0) >= 2 and (self.state.phase or "") in (
@@ -2505,12 +2707,13 @@ class MatchStateTracker:
                 snipe_seat = self.parser.parse_snipe_seat(
                     frame_bgr, int(self.state.round_num or 0), self.state.phase or ""
                 )
-        except Exception:
+        except Exception as exc:
+            _log_vision_failure("tracker.final_snipe_seat", exc)
             snipe_seat = None
         try:
             self._sync_behavior(self.state.phase or "", [], snipe_seat=snipe_seat)
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_vision_failure("tracker.final_sync_behavior", exc)
         self.state.last_updated = now
         return self.state
 
@@ -2563,6 +2766,7 @@ class MatchStateTracker:
             self.last_final_parse_ms = 0.0
             self.state.final_bid_state = None
             self.state.round_offers = []
+            self.state.early_bid_cost = None
             self.state.countdown_sec = None
             self.state.phase = "结算"
             self._venue_confirmed = False
@@ -2581,8 +2785,8 @@ class MatchStateTracker:
                     )
                     if gt is not None:
                         self.state.debrief = gt
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_vision_failure("tracker.debrief_ground_truth", exc)
             self.state.last_updated = now
             return self.state
         if screen_type == "matching_confirm":
@@ -2596,6 +2800,8 @@ class MatchStateTracker:
             self.state.round_offers = []
             self.state.final_bid_state = None
             self.state.sunk_cost = 0
+            self.state.early_bid_cost = None
+            self.state.p1_trait_badge = ""
             self.state.countdown_sec = None
             self.state.clues = AggregateClues()
             self.state.debrief = None
@@ -2615,7 +2821,8 @@ class MatchStateTracker:
             if not any(player.manual_locked for player in self.state.players):
                 try:
                     candidates = self.parser.match_players(frame_bgr)
-                except Exception:
+                except Exception as exc:
+                    _log_vision_failure("tracker.confirm_match_players", exc)
                     candidates = []
                 self._merge_roster(candidates, source="confirm")
             self.state.last_updated = now
@@ -2638,6 +2845,7 @@ class MatchStateTracker:
         if round_num > 0 and round_num != prev_round:
             self.state.round_offers = []
             self.state.final_bid_state = None
+            self.state.early_bid_cost = None
             self._last_revealed_count = 0
             self._last_board_thumb = None
             self.parser.reset_offer_timer_history()
@@ -2648,8 +2856,8 @@ class MatchStateTracker:
             countdown = self.parser.parse_countdown(frame_bgr)
             if countdown is not None:
                 self.state.countdown_sec = countdown
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_vision_failure("tracker.countdown", exc)
         if phase in ("线索购买", "线索拍卖"):
             offer_type = "auction" if phase == "线索拍卖" else "buy"
             try:
@@ -2661,8 +2869,8 @@ class MatchStateTracker:
                         inferred = infer_venue_from_offers(offers, self.parser.roi)
                         if inferred:
                             self.state.venue = inferred
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_vision_failure("tracker.round_offers", exc)
         if phase in ("最终拍卖", "出价阶段") or round_num >= 5:
             try:
                 t0 = time.perf_counter()
@@ -2675,8 +2883,8 @@ class MatchStateTracker:
                 self.last_final_parse_ms = round((time.perf_counter() - t0) * 1000.0, 1)
                 if final_state is not None:
                     self.state.final_bid_state = final_state
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_vision_failure("tracker.final_bid_state", exc)
         if screen_type == "board" and self.parser.is_board_complete(frame_bgr):
             board_changed = self._board_roi_changed(frame_bgr)
             if (not self.state.board_items) or board_changed:
@@ -2697,8 +2905,12 @@ class MatchStateTracker:
                 sunk = self.parser.parse_sunk_cost(frame_bgr)
                 if sunk > 0:
                     self.state.sunk_cost = sunk
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_vision_failure("tracker.sunk_cost", exc)
+            try:
+                self.state.early_bid_cost = self.parser.parse_early_bid_cost(frame_bgr)
+            except Exception as exc:
+                _log_vision_failure("tracker.early_bid_cost", exc)
             if (round_num == 1 or not self.state.players) and not any(
                 player.manual_locked for player in self.state.players
             ):
@@ -2708,7 +2920,8 @@ class MatchStateTracker:
                         prefer_left=True,
                         allowed_slugs=self._roster_slugs or None,
                     )
-                except Exception:
+                except Exception as exc:
+                    _log_vision_failure("tracker.left_match_players", exc)
                     candidates = []
                 self._merge_roster(candidates, source="left")
         if screen_type == "clue_table":
@@ -2723,8 +2936,8 @@ class MatchStateTracker:
             )
         try:
             self._refresh_player_head(frame_bgr, now)
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_vision_failure("tracker.refresh_player_head", exc)
         try:
             tracked = (
                 self.state.round_offers
@@ -2743,10 +2956,11 @@ class MatchStateTracker:
                     snipe_seat = self.parser.parse_snipe_seat(
                         frame_bgr, int(self.state.round_num or 0), phase or ""
                     )
-                except Exception:
+                except Exception as exc:
+                    _log_vision_failure("tracker.snipe_seat", exc)
                     snipe_seat = None
             self._sync_behavior(phase or "", tracked, snipe_seat=snipe_seat)
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_vision_failure("tracker.sync_behavior", exc)
         self.state.last_updated = now
         return self.state

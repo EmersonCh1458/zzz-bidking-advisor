@@ -301,10 +301,10 @@ class ReferenceScopeTests(unittest.TestCase):
             BoardItem(r0=2, c0=0, r1=4, c1=3),  # 3x4 grey outline
         ]
 
-    def predict(self, ref_min=None, n_sim=256):
+    def predict(self, ref_min=None, ref_max=None, n_sim=256):
         state = MatchState(
             in_auction=True,
-            clues=AggregateClues(ref_min=ref_min),
+            clues=AggregateClues(ref_min=ref_min, ref_max=ref_max),
             board_items=self._board(),
         )
         return AuctionPredictor(self.catalog, seed=37).predict(state, n_sim=n_sim)
@@ -332,6 +332,22 @@ class ReferenceScopeTests(unittest.TestCase):
         self.assertGreaterEqual(result.p10, 80_000_000)
         self.assertFalse(any("解析下限" in note for note in result.notes), result.notes)
         self.assertFalse(any("缩略图" in note for note in result.notes), result.notes)
+
+    def test_reversed_reference_bounds_are_ignored_not_lifted(self):
+        base = self.predict()
+        result = self.predict(ref_min=80_000_000, ref_max=5_000_000)
+
+        self.assertEqual(result.expected_total, base.expected_total)
+        self.assertEqual(result.p10, base.p10)
+        self.assertTrue(any("参考区间异常" in note for note in result.notes), result.notes)
+        self.assertFalse(any("整盒参考下限" in note for note in result.notes), result.notes)
+
+    def test_negative_reference_bound_is_ignored(self):
+        base = self.predict()
+        result = self.predict(ref_min=-1, ref_max=5_000_000)
+
+        self.assertEqual(result.expected_total, base.expected_total)
+        self.assertTrue(any("参考区间异常" in note for note in result.notes), result.notes)
 
 
 class ReferenceScopeUiTests(unittest.TestCase):

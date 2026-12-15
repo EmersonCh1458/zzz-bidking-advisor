@@ -24,6 +24,7 @@ from PIL import Image
 from . import winutil
 from .config import HOTKEY_META, load_config, save_config
 from .hud_renderer import BASE_HEIGHT, BASE_WIDTH, render_hud_image
+from .throttle_log import log_throttled
 
 HUD_TITLE = "ZZZ-BIDKING-ADVISOR-HUD"
 OPACITY_STEPS = (100, 88, 76, 64, 52, 40)
@@ -42,6 +43,17 @@ AC_SRC_ALPHA = 0x01
 DIB_RGB_COLORS = 0
 
 _IS_WIN = winutil.IS_WINDOWS
+
+
+def _log_overlay_failure(key: str, exc: BaseException, *, level: str = "WARN") -> None:
+    """Log a hot-path HUD failure with per-key rate limiting."""
+    log_throttled(
+        "OVERLAY",
+        f"overlay.{key}",
+        f"{key} 失败: {type(exc).__name__}: {exc}",
+        level=level,
+    )
+
 
 if _IS_WIN:
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -224,7 +236,8 @@ def _win32_error_text(prefix: str, code: Optional[int] = None) -> str:
         code = ctypes.get_last_error()
     try:
         detail = ctypes.FormatError(code).strip()
-    except Exception:
+    except Exception as exc:
+        _log_overlay_failure("win32_error_text", exc, level="DEBUG")
         detail = ""
     return f"{prefix}: Win32 error {code}" + (f" ({detail})" if detail else "")
 
@@ -361,7 +374,8 @@ class HudController:
                 dpi = int(_user32.GetDpiForWindow(hwnd))
                 if dpi >= 96:
                     self._dpi_scale = dpi / 96.0
-            except Exception:
+            except Exception as exc:
+                _log_overlay_failure("attach_hwnd.dpi", exc)
                 self._dpi_scale = 1.0
         self._place()
         self._apply_all()
@@ -428,8 +442,8 @@ class HudController:
         self.cfg["pos"] = [self._pos[0], self._pos[1]]
         try:
             save_config(self.cfg)
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_overlay_failure("save_position", exc)
         return True
 
     def reset_position(self) -> bool:
@@ -437,8 +451,8 @@ class HudController:
         self.cfg["pos"] = None
         try:
             save_config(self.cfg)
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_overlay_failure("reset_position", exc)
         self._place()
         return True
 
@@ -532,6 +546,7 @@ class HudController:
             self.last_error = None
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
+            _log_overlay_failure("redraw", exc)
             if strict:
                 raise
 
@@ -557,8 +572,8 @@ def _report_error(message: str) -> None:
         from .issue_export import LOG_BUFFER
 
         LOG_BUFFER.append("HUD", message, level="ERROR")
-    except Exception:
-        pass
+    except Exception as exc:
+        _log_overlay_failure("report_error", exc)
 
 
 def is_running() -> bool:
@@ -570,7 +585,8 @@ def is_running() -> bool:
         return False
     try:
         return bool(_user32.IsWindow(ctrl.hwnd))
-    except Exception:
+    except Exception as exc:
+        _log_overlay_failure("is_running", exc)
         return False
 
 
@@ -579,7 +595,8 @@ def _fetch_http_state(url: str) -> Optional[Dict[str, Any]]:
         req = urllib.request.Request(url.rstrip("/") + "/api/state", method="GET")
         with urllib.request.urlopen(req, timeout=1.5) as resp:
             return json.loads(resp.read().decode("utf-8"))
-    except Exception:
+    except Exception as exc:
+        _log_overlay_failure("fetch_http_state", exc)
         return None
 
 
@@ -698,7 +715,8 @@ def run_overlay(
                 if state_provider is not None:
                     try:
                         data = state_provider()
-                    except Exception:
+                    except Exception as exc:
+                        _log_overlay_failure("state_provider", exc)
                         data = None
                 else:
                     data = _fetch_http_state(url)
@@ -737,12 +755,12 @@ def run_overlay(
             try:
                 if _user32.IsWindow(hwnd):
                     _user32.DestroyWindow(hwnd)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_overlay_failure("cleanup_destroy_window", exc)
         try:
             _user32.UnregisterClassW(cls_name, hinst)
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_overlay_failure("cleanup_unregister_class", exc)
 
 
 def start_overlay_thread(
@@ -761,8 +779,8 @@ def start_overlay_thread(
         _active_controller = None
         try:
             stale.shutdown()
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_overlay_failure("stale_shutdown", exc)
     _last_startup_error = None
 
     def _runner() -> None:
