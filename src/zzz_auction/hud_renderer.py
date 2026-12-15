@@ -176,6 +176,21 @@ def _build_action(
         tail = f"{target}{quota}".strip()
         if s1_warn:
             tail = f"{tail} · S1预警" if tail else "S1预警"
+        ppg = fb.get("ppg_shadow")
+        if isinstance(ppg, dict) and ppg.get("action"):
+            ppg_act = str(ppg.get("action"))
+            if ppg.get("guard_triggered"):
+                ppg_tag = "PPG护栏弃"
+            elif ppg_act == "hold":
+                ppg_tag = "PPG稳"
+            elif ppg_act == "abandon":
+                ppg_tag = "PPG弃"
+            else:
+                inc_w = int(ppg.get("increment") or 0) // 10000
+                ppg_tag = f"PPG+{inc_w}w" if inc_w > 0 else "PPG加"
+            if ppg.get("s2_warning") == "overestimate" and not ppg.get("guard_triggered"):
+                ppg_tag += "(高估)"
+            tail = f"{tail} · {ppg_tag}" if tail else ppg_tag
         return (
             tone,
             _ACTION_LABELS.get(fb_act, str(fb_act)),
@@ -428,7 +443,7 @@ def render_hud_image(
     draw.text((tx + px(5), y3 + px(7)), tag_txt, font=f_tag, fill=fg_c)
     tx += tw + px(6)
 
-    tail_fit = _fit_text(draw, tail_txt, f_alert, px(120))
+    tail_fit = _fit_text(draw, tail_txt, f_alert, px(155))
     tail_w = int(draw.textlength(tail_fit, font=f_alert)) if tail_fit else 0
     act_fit = _fit_text(draw, act_txt, f_act, w - tx - tail_w - px(14))
     draw.text((tx, y3 + px(6)), act_fit, font=f_act, fill=(232, 238, 245, 255))

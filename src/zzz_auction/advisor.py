@@ -47,6 +47,7 @@ from .policy import (
     should_snipe,
     summarize_outline_risk,
 )
+from .ppg_policy import predict_final_bid_shadow
 
 VENUE_LABELS = {"dazhong": "大众场", "xingui": "新贵场", "fuhao": "富豪场"}
 SNIPE_DECISION_LABELS = {
@@ -920,6 +921,10 @@ def advise_final_bid(
     plan = plan_final_bid(prediction, state, econ, outline_risk=risk)
     panel = state.final_bid_state or FinalBidState()
     s1_signal = _final_bid_s1_signal(plan.action, route, jev_result)
+    try:
+        ppg_shadow = predict_final_bid_shadow(state, prediction, econ)
+    except Exception:
+        ppg_shadow = None
     reason = plan.reason + (
         f"；{s1_signal['note']}" if s1_signal and s1_signal["note"] else ""
     )
@@ -943,6 +948,7 @@ def advise_final_bid(
         "must_raise": panel.must_raise,
         "outline_risk": _outline_risk_payload(risk),
         "system1_signal": s1_signal,
+        "ppg_shadow": ppg_shadow,
         **_route_fields(route, jev_result),
     }
 
