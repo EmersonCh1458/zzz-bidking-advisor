@@ -74,7 +74,7 @@ class ControlBoxApp:
         ctk.set_default_color_theme("dark-blue")
 
         self.root = ctk.CTk()
-        self.root.title("ZZZ Bidking Advisor 控制台 · v0.5.1")
+        self.root.title("ZZZ Bidking Advisor 控制台 · v0.5.2")
         self.root.geometry("690x900")
         self.root.minsize(640, 760)
         self.root.configure(fg_color="#14171c")
