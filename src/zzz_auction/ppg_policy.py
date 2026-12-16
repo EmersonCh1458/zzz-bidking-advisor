@@ -296,10 +296,13 @@ class PpgFinalPolicyEngine:
         probs = _softmax(masked_logits)
         act_idx = int(np.argmax(masked_logits))
         kmin_ratio = float(obs[0, 3])
+        kmin = float(prediction.known_min or 0.0)
         guard_triggered = False
         anchor = max(cur_high, min_b)
         if (
             act_idx > 0
+            and kmin > 0
+            and anchor > 0
             and kmin_ratio < LOW_FLOOR_GUARD_RATIO
             and ev > LOW_FLOOR_OVERESTIMATE_MULT * anchor
         ):

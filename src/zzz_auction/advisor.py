@@ -1158,6 +1158,7 @@ def build_advice(
             snipe_threat_level,
             already_sniped=already_sniped,
             outline_risk=outline_risk,
+            observed_cost=state.early_bid_cost,
         )
         snipe = {
             "should_snipe": decision.should_snipe,

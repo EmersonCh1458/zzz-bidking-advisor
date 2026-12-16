@@ -195,6 +195,50 @@ class PpgEngineInferenceTests(unittest.TestCase):
         self.assertGreater(advice.action_probs[0], 0.99)
         self.assertLess(advice.action_probs[1], 1e-6)
 
+    def test_zero_known_min_does_not_trigger_low_floor_guard(self) -> None:
+        state = _state(
+            final_bid_state=FinalBidState(
+                rankings=[
+                    BidRanking(rank=1, player="2P", bid=600_000, player_verified=True)
+                ],
+                my_bid=0,
+                remaining_bids=5,
+                max_bids=5,
+                min_bid=600_000,
+            )
+        )
+        prediction = _prediction(total=2_000_000, known_min=0, known_max=2_000_000)
+        engine = _make_engine([[0.0, 6.0, 0.0, 0.0, 0.0]])
+        advice = engine.infer(state, prediction, load_venue_economics("fuhao"))
+        self.assertIsNotNone(advice)
+        assert advice is not None
+        self.assertEqual(advice.action, "raise")
+        self.assertFalse(advice.guard_triggered)
+        self.assertNotIn("低保底护栏禁拍", advice.note)
+
+    def test_low_known_min_with_high_ev_triggers_guard_and_abandons(self) -> None:
+        state = _state(
+            final_bid_state=FinalBidState(
+                rankings=[
+                    BidRanking(rank=1, player="2P", bid=600_000, player_verified=True)
+                ],
+                my_bid=0,
+                remaining_bids=5,
+                max_bids=5,
+                min_bid=600_000,
+            )
+        )
+        # known_min / E[V] = 50k / 2.5M = 2% < 5%; E[V] 2.5M > 3 * max(600k, 600k).
+        prediction = _prediction(total=2_500_000, known_min=50_000, known_max=3_000_000)
+        engine = _make_engine([[0.0, 6.0, 0.0, 0.0, 0.0]])
+        advice = engine.infer(state, prediction, load_venue_economics("fuhao"))
+        self.assertIsNotNone(advice)
+        assert advice is not None
+        self.assertEqual(advice.action, "abandon")
+        self.assertEqual(advice.action_index, 0)
+        self.assertTrue(advice.guard_triggered)
+        self.assertIn("低保底护栏禁拍", advice.note)
+
     def test_low_floor_guard_overrides_raise_with_abandon(self) -> None:
         state = _state(
             final_bid_state=FinalBidState(
@@ -246,7 +290,9 @@ class PpgEngineInferenceTests(unittest.TestCase):
 
 
 class AdvisorPpgShadowIntegrationTests(unittest.TestCase):
-    def test_advise_final_bid_attaches_ppg_shadow_without_overriding_primary(self) -> None:
+    def test_advise_final_bid_attaches_ppg_shadow_without_overriding_primary(
+        self,
+    ) -> None:
         from unittest.mock import patch
         from zzz_auction.advisor import advise_final_bid
 
@@ -262,7 +308,9 @@ class AdvisorPpgShadowIntegrationTests(unittest.TestCase):
                 min_bid=600_000,
             )
         )
-        prediction = _prediction(total=3_000_000, known_min=600_000, known_max=3_500_000)
+        prediction = _prediction(
+            total=3_000_000, known_min=600_000, known_max=3_500_000
+        )
         fake_shadow = {
             "action": "abandon",
             "action_index": 0,
@@ -273,7 +321,9 @@ class AdvisorPpgShadowIntegrationTests(unittest.TestCase):
             "s2_warning": "overestimate",
             "note": "PPG影子: 弃权吃分红 (91%)",
         }
-        with patch("zzz_auction.advisor.predict_final_bid_shadow", return_value=fake_shadow):
+        with patch(
+            "zzz_auction.advisor.predict_final_bid_shadow", return_value=fake_shadow
+        ):
             res = advise_final_bid(state, prediction, state.final_bid_state, econ)
         self.assertEqual(res["action"], "raise")
         self.assertEqual(res["ppg_shadow"], fake_shadow)
@@ -294,8 +344,13 @@ class AdvisorPpgShadowIntegrationTests(unittest.TestCase):
                 min_bid=600_000,
             )
         )
-        prediction = _prediction(total=3_000_000, known_min=600_000, known_max=3_500_000)
-        with patch("zzz_auction.advisor.predict_final_bid_shadow", side_effect=RuntimeError("boom")):
+        prediction = _prediction(
+            total=3_000_000, known_min=600_000, known_max=3_500_000
+        )
+        with patch(
+            "zzz_auction.advisor.predict_final_bid_shadow",
+            side_effect=RuntimeError("boom"),
+        ):
             res = advise_final_bid(state, prediction, state.final_bid_state, econ)
         self.assertEqual(res["action"], "raise")
         self.assertIsNone(res["ppg_shadow"])

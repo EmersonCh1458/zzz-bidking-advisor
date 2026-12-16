@@ -20,11 +20,29 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple, Union, cast  # noqa: F401
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union, cast  # noqa: F401
 
 import cv2
 import numpy as np
-from rapidocr_onnxruntime import RapidOCR
+
+try:  # Keep module importable in headless environments without RapidOCR.
+    from rapidocr_onnxruntime import RapidOCR
+except ImportError:  # pragma: no cover - depends on environment
+    RapidOCR = None  # type: ignore[assignment]
+
+
+def _require_rapidocr() -> Any:
+    global RapidOCR
+    if RapidOCR is None:
+        try:
+            from rapidocr_onnxruntime import RapidOCR as rapidocr_cls
+        except ImportError as exc:
+            raise RuntimeError(
+                "rapidocr_onnxruntime 未安装，无法初始化 OCR；请安装依赖或仅使用无头测试"
+            ) from exc
+        RapidOCR = rapidocr_cls
+    return RapidOCR
+
 
 from .behavior import BehaviorAccountant
 from .board_grid import (  # noqa: F401 - re-exported compatibility surface
@@ -201,7 +219,8 @@ class BoardVisionParser(BoardGridMixin):
         except ValueError as exc:
             _log_vision_failure("parser.ocr_threads_env", exc, level="DEBUG")
             threads = 4
-        self.ocr = RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=1)
+        ocr_cls = _require_rapidocr()
+        self.ocr = ocr_cls(intra_op_num_threads=threads, inter_op_num_threads=1)
         self.templates: Dict[int, np.ndarray] = {}
         for category_id, filename in TEMPLATE_FILES.items():
             path = template_dir / filename
@@ -2302,7 +2321,88 @@ class MatchStateTracker:
         self._idle_since: Optional[float] = None
         self._seat_ready_since: List[Optional[float]] = [None, None, None, None]
         self._clue_applied: set = set()
+        self._final_bid_valid: Dict[int, int] = {}
+        self._final_bid_pending: Dict[int, Tuple[int, int]] = {}
         self.accountant = BehaviorAccountant()
+
+    def _reset_final_bid_filter(self) -> None:
+        self._final_bid_valid = {}
+        self._final_bid_pending = {}
+
+    @staticmethod
+    def _final_bid_seat(row: Any) -> int:
+        if bool(getattr(row, "is_self", False)):
+            return 1
+        player = str(getattr(row, "player", "") or "").strip()
+        match = re.match(r"^([1-4])\s*[Pp]$", player)
+        if match:
+            return int(match.group(1))
+        match = re.match(r"^([1-4])", player)
+        return int(match.group(1)) if match else 0
+
+    @staticmethod
+    def _final_bid_venue_bounds(venue: str) -> Tuple[int, int]:
+        bounds = {
+            "dazhong": (300_000, 50_000),
+            "xingui": (4_000_000, 250_000),
+            "fuhao": (8_000_000, 500_000),
+        }
+        return bounds.get(str(venue or "").strip().lower(), (8_000_000, 500_000))
+
+    def _stabilize_final_bid_state(self, final_state: FinalBidState) -> FinalBidState:
+        """Cross-frame monotonic + bid-step debounce for verified final bids."""
+        cap, step_small = self._final_bid_venue_bounds(self.state.venue)
+        ev = max(
+            float(self.state.clues.ref_min or 0.0),
+            float(self.state.clues.ref_max or 0.0),
+        )
+        upper_bound = max(cap * 3, int(ev * 3))
+        saw_self_row = False
+        for row in final_state.rankings or []:
+            if not bool(getattr(row, "player_verified", False)):
+                continue
+            seat = self._final_bid_seat(row)
+            if seat <= 0:
+                continue
+            bid = int(row.bid or 0)
+            if bid <= 0:
+                continue
+            last = self._final_bid_valid.get(seat)
+            suspicious = bid > upper_bound
+            if not suspicious and last is not None:
+                if bid < last:
+                    suspicious = True
+                elif bid > last and step_small > 0 and (bid - last) % step_small != 0:
+                    suspicious = True
+            if suspicious:
+                pending = self._final_bid_pending.get(seat)
+                if pending is not None and pending[0] == bid:
+                    count = pending[1] + 1
+                else:
+                    count = 1
+                if count >= 2:
+                    self._final_bid_valid[seat] = bid
+                    self._final_bid_pending.pop(seat, None)
+                    accepted = bid
+                else:
+                    self._final_bid_pending[seat] = (bid, count)
+                    accepted = last if last is not None else 0
+            else:
+                self._final_bid_valid[seat] = bid
+                self._final_bid_pending.pop(seat, None)
+                accepted = bid
+            row.bid = accepted
+            if seat == 1:
+                saw_self_row = True
+                final_state.my_bid = accepted
+        if final_state.rankings and final_state.rank_bid_values:
+            if len(final_state.rank_bid_values) == len(final_state.rankings):
+                final_state.rank_bid_values = [
+                    int(row.bid or 0) for row in final_state.rankings
+                ]
+        elif saw_self_row and final_state.my_bid is not None:
+            final_state.my_bid = int(final_state.my_bid or 0)
+        return final_state
 
     def reset(self) -> None:
         self.state = MatchState()
@@ -2320,6 +2420,7 @@ class MatchStateTracker:
         self._idle_since = None
         self._seat_ready_since = [None, None, None, None]
         self._clue_applied = set()
+        self._reset_final_bid_filter()
         self.accountant.reset()
         self.parser.reset_parser_caches()
 
@@ -2329,6 +2430,7 @@ class MatchStateTracker:
             self._pending_players = None
         self._roster_slugs = ()
         self._last_board_thumb = None
+        self._reset_final_bid_filter()
 
     def set_manual_player(
         self, seat: int, *, slug: str, name: str, threat_level: str, archetype: str
@@ -2657,6 +2759,8 @@ class MatchStateTracker:
         self.state.screen_type = screen_type
         self.state.in_auction = True
         if round_num > 0:
+            if round_num != self.state.round_num:
+                self._reset_final_bid_filter()
             self.state.round_num = round_num
         if phase:
             self.state.phase = phase
@@ -2681,14 +2785,15 @@ class MatchStateTracker:
             )
             self.last_final_parse_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             if final_state is not None:
-                self.state.final_bid_state = final_state
+                self.state.final_bid_state = self._stabilize_final_bid_state(
+                    final_state
+                )
         except Exception as exc:
             _log_vision_failure("tracker.final_bid_state", exc)
         try:
-            if self.state.sunk_cost <= 0:
-                sunk = self.parser.parse_sunk_cost(frame_bgr)
-                if sunk > 0:
-                    self.state.sunk_cost = sunk
+            sunk = self.parser.parse_sunk_cost(frame_bgr)
+            if int(sunk or 0) > self.state.sunk_cost:
+                self.state.sunk_cost = int(sunk)
         except Exception as exc:
             _log_vision_failure("tracker.final_sunk_cost", exc)
         try:
@@ -2772,6 +2877,7 @@ class MatchStateTracker:
             self._venue_confirmed = False
             if entering:
                 self.state.debrief = None
+                self._reset_final_bid_filter()
                 self.parser.reset_debrief_stability()
             try:
                 current = self.state.debrief
@@ -2811,6 +2917,7 @@ class MatchStateTracker:
                 self._roster_slugs = ()
                 self._last_board_thumb = None
                 self._pending_players = None
+                self._reset_final_bid_filter()
                 invalidate = getattr(self.parser, "invalidate_hud_cache", None)
                 if callable(invalidate):
                     invalidate()
@@ -2850,6 +2957,7 @@ class MatchStateTracker:
             self._last_board_thumb = None
             self.parser.reset_offer_timer_history()
             self._clue_applied.clear()
+            self._reset_final_bid_filter()
         if phase and phase not in ("最终拍卖", "出价阶段") and round_num < 5:
             self.state.final_bid_state = None
         try:
@@ -2882,7 +2990,9 @@ class MatchStateTracker:
                 )
                 self.last_final_parse_ms = round((time.perf_counter() - t0) * 1000.0, 1)
                 if final_state is not None:
-                    self.state.final_bid_state = final_state
+                    self.state.final_bid_state = self._stabilize_final_bid_state(
+                        final_state
+                    )
             except Exception as exc:
                 _log_vision_failure("tracker.final_bid_state", exc)
         if screen_type == "board" and self.parser.is_board_complete(frame_bgr):

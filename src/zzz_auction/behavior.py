@@ -234,6 +234,12 @@ class BehaviorAccountant:
                     ),
                     None,
                 )
+            if (
+                event_type == "final_bid"
+                and final_target
+                and final_target > self.prev_final_bids.get(1, 0)
+            ):
+                self.prev_final_bids[1] = final_target
             new_events.append(
                 self._emit(
                     round_num=round_num,

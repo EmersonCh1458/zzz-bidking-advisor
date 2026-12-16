@@ -483,6 +483,7 @@ def should_snipe(
     already_sniped: bool = False,
     aggression: float = 1.0,
     outline_risk: Optional[OutlineRiskSummary] = None,
+    observed_cost: Optional[int] = None,
 ) -> SnipeDecision:
     """R2~R4 one global early-snipe opportunity (铁律④)."""
     if already_sniped:
@@ -498,7 +499,10 @@ def should_snipe(
     # only avoid treating a high-variance board as a sure thing.
     if risk_score >= OUTLINE_RISK_MIN_SCORE:
         probability *= max(0.65, 1.0 - 0.12 * risk_score)
-    cost = int(economics.early_bid_costs.get(round_num, 0))
+    if observed_cost is not None and int(observed_cost) >= 0:
+        cost = int(observed_cost)
+    else:
+        cost = int(economics.early_bid_costs.get(round_num, 0))
     expected_value = probability * max(0.0, float(prize_value)) - cost
     risk_buffer = (
         cost * 0.05 * risk_score if risk_score >= OUTLINE_RISK_MIN_SCORE else 0.0
@@ -1240,6 +1244,8 @@ def plan_final_bid(
     low_floor_anchor = max(leader_bid, minimum)
     if (
         predicted > 0
+        and known_min > 0
+        and low_floor_anchor > 0
         and low_floor_ratio < LOW_FLOOR_GUARD_RATIO
         and predicted > LOW_FLOOR_OVERESTIMATE_MULT * low_floor_anchor
     ):
