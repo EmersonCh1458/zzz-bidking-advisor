@@ -3,17 +3,74 @@ name: CI
 on:
   push:
     branches: ["main", "feat/**"]
+    paths-ignore:
+      - "**/*.md"
+      - "README/**"
+      - "research/**"
+      - "LICENSE"
+      - "*.txt"
   pull_request:
     branches: ["main"]
+    paths-ignore:
+      - "**/*.md"
+      - "README/**"
+      - "research/**"
+      - "LICENSE"
+      - "*.txt"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  test-linux:
+    name: Test & Asset Guard (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OpenCV system libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.11
+
+      - name: Guard model assets
+        run: |
+          uv run python -c "
+          from pathlib import Path
+          models = Path('data/models')
+          expected = {
+              'jev_student_int8.onnx': (50_000, 500_000),
+              'zzz_ppg_policy_v4_best.onnx': (200_000, 2_000_000),
+              'zzz_yolo11n_v2_1.onnx': (2_000_000, 25_000_000),
+          }
+          for name, (lo, hi) in expected.items():
+              p = models / name
+              assert p.is_file(), f'Missing model: {p}'
+              sz = p.stat().st_size
+              assert lo <= sz <= hi, f'{name} size {sz} out of [{lo}, {hi}]'
+          print('All 3 ONNX models verified.')
+          "
+
+      - name: Run pytest
+        run: uv run pytest -q
+
   test-windows:
     name: Test & Asset Guard (Windows)
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -49,4 +106,4 @@ jobs:
           "@
 
       - name: Run pytest
-        run: uv run python -m pytest -q
+        run: uv run pytest -q
