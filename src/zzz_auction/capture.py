@@ -2,18 +2,34 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 import cv2
-import mss
 import numpy as np
+
+try:  # Keep module importable in headless environments without mss.
+    import mss
+except ImportError:  # pragma: no cover - depends on environment
+    mss = None  # type: ignore[assignment]
 
 from .issue_export import LOG_BUFFER
 
 
+def _require_mss() -> Any:
+    module = mss
+    if module is None:
+        try:
+            import mss as module  # type: ignore[no-redef]
+        except ImportError as exc:
+            raise RuntimeError(
+                "mss 未安装，无法执行屏幕捕获；请安装 mss 或仅使用无头测试"
+            ) from exc
+    return module
+
+
 def list_monitors() -> List[dict]:
     """Return available monitors (1-based index matching mss.monitors[1:])."""
-    with mss.mss() as sct:
+    with _require_mss().mss() as sct:
         mons = []
         for idx, m in enumerate(sct.monitors[1:], start=1):
             mons.append(
@@ -174,7 +190,7 @@ class ScreenCaptureWorker:
             self._frame_ready.set()
 
     def capture_once(self) -> Optional[np.ndarray]:
-        with mss.mss() as sct:
+        with _require_mss().mss() as sct:
             idx = self.monitor_index
             if idx < 1 or idx >= len(sct.monitors):
                 idx = 1
@@ -182,7 +198,7 @@ class ScreenCaptureWorker:
             raw = sct.grab(mon)
             return _bgra_to_bgr(raw)
 
-    def _grab(self, sct: mss.mss) -> np.ndarray:
+    def _grab(self, sct: Any) -> np.ndarray:
         idx = self.monitor_index
         if idx < 1 or idx >= len(sct.monitors):
             idx = 1
@@ -192,7 +208,7 @@ class ScreenCaptureWorker:
 
     def _capture_loop(self, stop_event: threading.Event) -> None:
         try:
-            with mss.mss() as sct:
+            with _require_mss().mss() as sct:
                 while not stop_event.is_set():
                     t0 = time.perf_counter()
                     try:

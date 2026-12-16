@@ -241,7 +241,8 @@ class CaptureBgrHotspotTests(unittest.TestCase):
 
         worker = ScreenCaptureWorker(lambda _frame: None)
         with patch(
-            "zzz_auction.capture.mss.mss", side_effect=lambda: nullcontext(screen)
+            "zzz_auction.capture._require_mss",
+            return_value=SimpleNamespace(mss=lambda: nullcontext(screen)),
         ):
             once = worker.capture_once()
             grabbed = worker._grab(screen)

@@ -234,6 +234,12 @@ class BehaviorAccountant:
                     ),
                     None,
                 )
+            if (
+                event_type == "final_bid"
+                and final_target
+                and final_target > self.prev_final_bids.get(1, 0)
+            ):
+                self.prev_final_bids[1] = final_target
             new_events.append(
                 self._emit(
                     round_num=round_num,
@@ -259,7 +265,10 @@ class BehaviorAccountant:
         ):
             seat = max(1, min(4, int(snipe_seat)))
             snipe_key = (int(round_num), seat)
-            if snipe_key not in self.sniped_recorded:
+            # The 👑 snipe window opens only once per match.  Checking the whole
+            # set (not just this round/seat) stops a cross-round re-read from
+            # booking ``snipe_rush`` twice.
+            if not self.sniped_recorded:
                 self.sniped_recorded.add(snipe_key)
                 snipe_cost = (
                     0
@@ -346,10 +355,15 @@ class BehaviorAccountant:
             for row in final_bid_state.rankings or []:
                 if not row.player_verified or int(row.bid or 0) <= 0:
                     continue
-                match = re.search(r"([1-4])\s*P", str(row.player or ""), re.IGNORECASE)
-                if not match:
-                    continue
-                seat = int(match.group(1))
+                if row.is_self:
+                    seat = 1
+                else:
+                    match = re.search(
+                        r"([1-4])\s*P", str(row.player or ""), re.IGNORECASE
+                    )
+                    if not match:
+                        continue
+                    seat = int(match.group(1))
                 bid_val = int(row.bid)
                 if bid_val > self.prev_final_bids.get(seat, 0):
                     self.prev_final_bids[seat] = bid_val

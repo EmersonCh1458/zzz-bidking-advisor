@@ -131,3 +131,34 @@ def test_build_action_without_capture_payload_keeps_advice():
     assert tone == "good"
     assert tag != "未捕获"
     assert "加价" in text
+
+
+def test_build_action_surfaces_ppg_shadow_tag():
+    st = {"in_auction": True}
+    advice = {
+        "final_bid": {
+            "action": "raise",
+            "target_bid": 1_100_000,
+            "remaining_bids": 4,
+            "max_bids": 5,
+            "instruction": "加价至 1,100,000",
+            "ppg_shadow": {
+                "action": "abandon",
+                "increment": 0,
+                "guard_triggered": False,
+                "s2_warning": "overestimate",
+            },
+        }
+    }
+    tone, _tag, _text, tail = _build_action(st, advice)
+    assert tone == "good"
+    assert "PPG弃(高估)" in tail
+
+    advice["final_bid"]["ppg_shadow"] = {
+        "action": "abandon",
+        "increment": 0,
+        "guard_triggered": True,
+        "s2_warning": "",
+    }
+    _tone, _tag, _text, tail_guard = _build_action(st, advice)
+    assert "PPG护栏弃" in tail_guard

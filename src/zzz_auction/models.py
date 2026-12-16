@@ -113,6 +113,7 @@ class PlayerSlot(BaseModel):
     is_self: bool = False
     avatar_score: float = 0.0
     status_text: str = ""
+    trait_badge: str = ""
     warnings: List[str] = Field(default_factory=list)
     top_candidates: List[PlayerCandidate] = Field(default_factory=list)
     manual_locked: bool = False
@@ -269,6 +270,8 @@ class MatchState(BaseModel):
     player_balance: Optional[int] = None
     players: List[PlayerSlot] = Field(default_factory=list)
     sunk_cost: int = 0
+    early_bid_cost: Optional[int] = None
+    p1_trait_badge: str = ""
     round_offers: List[ClueOffer] = Field(default_factory=list)
     final_bid_state: Optional[FinalBidState] = None
     countdown_sec: Optional[float] = None

@@ -9,7 +9,11 @@ from zzz_auction.paths import resource_root
 class OfflineAssetsTest(unittest.TestCase):
     def test_bundled_onnx_models_present(self):
         models = resource_root() / "data" / "models"
-        for name in ("jev_student_int8.onnx", "zzz_yolo11n_v2_1.onnx"):
+        for name in (
+            "jev_student_int8.onnx",
+            "zzz_yolo11n_v2_1.onnx",
+            "zzz_ppg_policy_v4_best.onnx",
+        ):
             path = models / name
             self.assertTrue(path.is_file(), f"缺少离线模型: {path}")
             self.assertGreater(path.stat().st_size, 1024, f"离线模型为空: {path}")

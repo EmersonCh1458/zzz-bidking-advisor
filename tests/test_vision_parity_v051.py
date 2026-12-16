@@ -9,7 +9,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from zzz_auction.models import ClueOffer, MatchState
+from zzz_auction.models import ClueOffer, MatchState, PlayerSlot
 from zzz_auction.ocr_parsers import load_roi_config
 from zzz_auction.vision import BoardVisionParser, MatchStateTracker
 
@@ -209,6 +209,196 @@ class SnipeSeatTests(unittest.TestCase):
         parser = _bare_parser()
         frame = self._frame_with_bell(3, color=(0, 255, 0))
         self.assertIsNone(parser.parse_snipe_seat(frame, 3, "线索购买"))
+
+
+class EarlyBidCostTests(unittest.TestCase):
+    def test_raw_ocr_text_with_thousand_separator(self) -> None:
+        parser = _bare_parser()
+        parser._ocr_text_nodet = (  # type: ignore[method-assign]
+            lambda frame_bgr, roi, scale=1.0: "150.000"
+        )
+        self.assertEqual(parser.parse_early_bid_cost(_frame()), 150_000)
+
+    def test_visible_zero_returns_zero(self) -> None:
+        parser = _bare_parser()
+        parser._ocr_text_nodet = (  # type: ignore[method-assign]
+            lambda frame_bgr, roi, scale=1.0: "0"
+        )
+        self.assertEqual(parser.parse_early_bid_cost(_frame()), 0)
+
+    def test_glyph_mask_recovers_when_raw_ocr_is_garbled(self) -> None:
+        parser = _bare_parser()
+        parser._frame_det_calls = 0
+        parser._frame_ocr_ms = 0.0
+        frame = _frame(0)
+        x0, y0, x1, y1 = parser.roi["rois"]["economy"]["early_bid_cost"]
+        # Coloured coin should be filtered out; white digit survives the mask.
+        frame[y0 + 4 : y0 + 26, x0 + 2 : x0 + 28] = (255, 120, 0)
+        frame[y0 + 14 : y0 + 28, x0 + 44 : x0 + 56] = (240, 240, 240)
+        seen = {}
+
+        def fake_ocr(canvas):
+            seen["shape"] = canvas.shape
+            box = [[0, 0], [10, 10], [100, 100], [10, 100], [0, 0]]
+            return ([[box, "0", 0.91]], None)
+
+        parser.ocr = fake_ocr  # type: ignore[method-assign]
+        parser._ocr_text_nodet = (  # type: ignore[method-assign]
+            lambda frame_bgr, roi, scale=1.0: "?乱"
+        )
+        self.assertEqual(parser.parse_early_bid_cost(frame), 0)
+        self.assertEqual(parser._frame_det_calls, 1)
+        self.assertGreater(seen["shape"][0], y1 - y0)
+
+    def test_blank_region_returns_none_without_fallback_ocr(self) -> None:
+        parser = _bare_parser()
+        parser._frame_det_calls = 0
+        parser._frame_ocr_ms = 0.0
+        parser._ocr_text_nodet = (  # type: ignore[method-assign]
+            lambda frame_bgr, roi, scale=1.0: ""
+        )
+
+        def fail_ocr(canvas):
+            raise AssertionError("mask OCR must not run for a blank ROI")
+
+        parser.ocr = fail_ocr  # type: ignore[method-assign]
+        self.assertIsNone(parser.parse_early_bid_cost(_frame(0)))
+
+
+class TraitBadgeTests(unittest.TestCase):
+    @staticmethod
+    def _profile(slug: str, name: str, short: str, skill: str, faction: str):
+        return SimpleNamespace(
+            slug=slug,
+            name=name,
+            short_name=short,
+            skill_name=skill,
+            faction=faction,
+            archetype="控场",
+            threat_level="high",
+        )
+
+    def _parser(self) -> BoardVisionParser:
+        parser = _bare_parser()
+        parser.characters = {  # type: ignore[assignment]
+            "alpha": self._profile("alpha", "测试角色", "测试", "特质甲", "独有阵营"),
+            "beta": self._profile("beta", "二号角色", "二号", "共享特质", "共享阵营"),
+            "gamma": self._profile("gamma", "三号角色", "三号", "共享特质", "共享阵营"),
+        }
+        return parser
+
+    def test_parse_badge_reads_configured_roi(self) -> None:
+        parser = _bare_parser()
+        captured = {}
+
+        def fake_cached(key, frame_bgr, roi, **kwargs):
+            captured["key"] = key
+            captured["roi"] = tuple(roi)
+            captured["kwargs"] = kwargs
+            return "  特质甲  "
+
+        parser._ocr_text_cached = fake_cached  # type: ignore[method-assign]
+        self.assertEqual(parser.parse_p1_trait_badge(_frame()), "特质甲")
+        self.assertEqual(captured["roi"], (12, 170, 115, 198))
+        self.assertEqual(captured["key"], "p1.trait_badge")
+        self.assertFalse(captured["kwargs"].get("allow_det_fallback", True))
+
+    def test_resolver_requires_unique_longest_match(self) -> None:
+        parser = self._parser()
+        self.assertEqual(
+            parser._resolve_trait_badge_character("特质甲触发").slug, "alpha"
+        )
+        self.assertIsNone(parser._resolve_trait_badge_character("共享特质"))
+        self.assertIsNone(
+            parser._resolve_trait_badge_character("特质甲", allowed_slugs={"beta"})
+        )
+        self.assertIsNone(parser._resolve_trait_badge_character(""))
+
+    def test_fill_slot_only_applies_to_unresolved_seat(self) -> None:
+        parser = self._parser()
+        seat1 = PlayerSlot(
+            seat=1, character_slug=None, warnings=["头像置信度不足，角色待确认"]
+        )
+        profile = parser._fill_slot_from_trait_badge(
+            seat1, "特质甲", allowed_slugs={"alpha", "beta"}
+        )
+        self.assertIsNotNone(profile)
+        assert profile is not None
+        self.assertEqual(seat1.character_slug, "alpha")
+        self.assertEqual(seat1.trait_badge, "特质甲")
+        self.assertIn("1P 特质角标兜底识别", seat1.warnings)
+        self.assertNotIn("头像置信度不足，角色待确认", seat1.warnings)
+
+        resolved = PlayerSlot(seat=1, character_slug="beta", trait_badge="")
+        self.assertIsNone(parser._fill_slot_from_trait_badge(resolved, "特质甲"))
+        self.assertEqual(resolved.character_slug, "beta")
+        self.assertEqual(resolved.trait_badge, "")
+
+    def test_match_players_uses_badge_only_as_fallback(self) -> None:
+        parser = self._parser()
+        frame = np.random.default_rng(0).integers(
+            0, 255, size=(720, 1280, 3), dtype=np.uint8
+        )
+        fallback_slots = [
+            PlayerSlot(seat=1, character_slug=None),
+            PlayerSlot(
+                seat=2,
+                character_slug="beta",
+                character_name="二号角色",
+                threat_level="high",
+                avatar_score=0.92,
+            ),
+        ]
+        with (
+            patch("zzz_auction.vision.match_player_crops", return_value=fallback_slots),
+            patch.object(parser, "parse_p1_trait_badge", return_value="特质甲"),
+        ):
+            players = parser.match_players(frame, prefer_left=True)
+        seat1 = next(player for player in players if player.seat == 1)
+        self.assertEqual(seat1.character_slug, "alpha")
+        self.assertEqual(seat1.trait_badge, "特质甲")
+        self.assertTrue(any("特质角标" in warning for warning in seat1.warnings))
+
+        confirmed_slots = [
+            PlayerSlot(
+                seat=1,
+                character_slug="beta",
+                character_name="二号角色",
+                threat_level="high",
+                avatar_score=0.92,
+            ),
+            PlayerSlot(
+                seat=2,
+                character_slug="alpha",
+                character_name="测试角色",
+                threat_level="high",
+                avatar_score=0.92,
+            ),
+        ]
+        with (
+            patch(
+                "zzz_auction.vision.match_player_crops", return_value=confirmed_slots
+            ),
+            patch.object(
+                parser,
+                "parse_p1_trait_badge",
+                side_effect=AssertionError("badge must not run when seat1 resolved"),
+            ),
+        ):
+            players = parser.match_players(frame, prefer_left=True)
+        seat1 = next(player for player in players if player.seat == 1)
+        self.assertEqual(seat1.character_slug, "beta")
+
+    def test_match_state_new_fields_default_and_serialize(self) -> None:
+        state = MatchState()
+        self.assertIsNone(state.early_bid_cost)
+        self.assertEqual(state.p1_trait_badge, "")
+        self.assertEqual(PlayerSlot(seat=1).trait_badge, "")
+        state.early_bid_cost = 150_000
+        state.p1_trait_badge = "特质甲"
+        dumped = state.model_dump()
+        self.assertEqual(dumped["early_bid_cost"], 150_000)
+        self.assertEqual(dumped["p1_trait_badge"], "特质甲")
 
 
 class SyncBehaviorTests(unittest.TestCase):

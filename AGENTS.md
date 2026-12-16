@@ -44,7 +44,8 @@
 | --- | --- |
 | `catalog.py` / `combinations.py` / `hero_skills.py` | 355 件藏品数据库、条件组合过滤、12 位角色规则表（基于 30+ 场实录与公开机制独立建模） |
 | `predictor.py` | System 2 约束蒙特卡洛采样兜底引擎 |
-| `jev_features.py` / `jev_inference.py` | 共享 64 维状态编码器与 `jev_student_int8.onnx` CPU INT8 推理引擎（`intra_op_num_threads=2`，0 VRAM） |
+| `jev_features.py` / `jev_inference.py` | 共享 64 维状态编码器与 `jev_student_int8.onnx`（`dual_cnn_cross_v6_2`，约 118 KB）CPU INT8 推理引擎（`intra_op_num_threads=2`，0 VRAM） |
+| `ppg_policy.py` | PPG v4（`zzz_ppg_policy_v4_best.onnx`，约 583 KB）终拍 Shadow 只读观测引擎，不覆盖主决策链路输出 |
 | `policy.py` / `advisor.py` | 官方 25% 溢价分红、步长可达路径规划、System 1/2 双轨路由与每步决策建议聚合 |
 
 ### 3. 交互与运行入口
@@ -56,7 +57,7 @@
 
 ## 三、数据资产（`data/`）
 
-- `data/models/`：`zzz_yolo11n_v2_1.onnx`（视口定位）、`jev_student_int8.onnx`（System 1 决策），通过 GitHub Releases 分发。
+- `data/models/`：`zzz_yolo11n_v2_1.onnx`（视口定位）、`jev_student_int8.onnx`（`dual_cnn_cross_v6_2`，约 118 KB，System 1 决策）、`zzz_ppg_policy_v4_best.onnx`（约 583 KB，PPG v4 终拍 Shadow 只读观测模式），通过 GitHub Releases 分发。
 - `data/bidking_collectibles.json`：355 件藏品基础数据（含 `width`、`height` 与 9 种不可旋转轮廓）。
 - `data/characters/` & `data/characters.json`：12 名竞拍角色头像与元数据。
 - `data/sprites/` & `data/sprites_index.json` & `data/templates/`：藏品精灵图、索引与品类图标模板。

@@ -193,6 +193,22 @@ class SystemRoutingTest(unittest.TestCase):
         route = resolve_system_route(state.to_jev_packet(), _fake_s1())
         self.assertEqual(route.route, "S2")
 
+    def test_route_ignores_non_top_card_in_coin_flip_band(self) -> None:
+        s1 = _fake_s1(confidence=0.93)
+        # Only the top card (0.90) matters; a non-top card near 0.50 must not
+        # force the whole decision into S2.
+        s1.card_positive_prob = (0.90, 0.50, 0.10)
+        route = resolve_system_route(_state().to_jev_packet(), s1)
+        self.assertEqual(route.route, "S1")
+        self.assertFalse(route.ambiguous)
+
+    def test_route_flags_close_top_card_in_coin_flip_band(self) -> None:
+        s1 = _fake_s1(confidence=0.93)
+        s1.card_positive_prob = (0.50, 0.46, 0.04)
+        route = resolve_system_route(_state().to_jev_packet(), s1)
+        self.assertEqual(route.route, "S2")
+        self.assertTrue(route.ambiguous)
+
     def test_advisor_uses_system1_when_trusted(self) -> None:
         with patch(
             "zzz_auction.jev_inference.predict_snapshot", return_value=_fake_s1()

@@ -1,3 +1,5 @@
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -112,14 +114,48 @@ class CaptureTests(unittest.TestCase):
         self.assertIn("视觉处理失败", append.call_args.args[1])
         self.assertEqual(append.call_args.kwargs.get("level"), "ERROR")
 
+
+class CaptureImportWithoutMssTests(unittest.TestCase):
+    def test_capture_and_server_import_without_mss(self):
+        script = """
+import builtins
+real_import = builtins.__import__
+def blocked(name, *args, **kwargs):
+    if name == 'mss' or name.startswith('mss.'):
+        raise ImportError('mss intentionally blocked')
+    return real_import(name, *args, **kwargs)
+builtins.__import__ = blocked
+from zzz_auction import capture, server  # noqa: F401
+assert capture.mss is None
+try:
+    capture.list_monitors()
+except RuntimeError as exc:
+    assert 'mss' in str(exc)
+else:
+    raise AssertionError('expected RuntimeError when grabbing without mss')
+print('ok')
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("ok", proc.stdout)
+
+
 class CaptureEndpointLoggingTests(unittest.TestCase):
     def test_capture_endpoints_write_log_buffer(self):
         before = len(LOG_BUFFER.all_entries())
-        with patch.object(server.engine.worker, "start") as start, patch.object(
-            type(server.engine.worker),
-            "running",
-            new_callable=PropertyMock,
-            return_value=True,
+        with (
+            patch.object(server.engine.worker, "start") as start,
+            patch.object(
+                type(server.engine.worker),
+                "running",
+                new_callable=PropertyMock,
+                return_value=True,
+            ),
         ):
             result = server.start_capture(
                 server.StartCaptureReq(monitor_index=1, interval_sec=1.0)
@@ -127,11 +163,14 @@ class CaptureEndpointLoggingTests(unittest.TestCase):
             self.assertTrue(result["running"])
             start.assert_called_once()
 
-        with patch.object(server.engine.worker, "stop") as stop, patch.object(
-            type(server.engine.worker),
-            "running",
-            new_callable=PropertyMock,
-            return_value=True,
+        with (
+            patch.object(server.engine.worker, "stop") as stop,
+            patch.object(
+                type(server.engine.worker),
+                "running",
+                new_callable=PropertyMock,
+                return_value=True,
+            ),
         ):
             result = server.stop_capture()
             self.assertTrue(result["ok"])

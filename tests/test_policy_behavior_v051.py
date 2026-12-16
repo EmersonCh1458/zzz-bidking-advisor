@@ -18,6 +18,7 @@ from zzz_auction.policy import (
     infer_dynamic_opponent_posteriors,
     load_venue_economics,
     plan_final_bid,
+    should_snipe,
 )
 
 
@@ -30,8 +31,8 @@ def _pred(total: float = 2_000_000.0) -> PredictionResult:
         p75=total * 1.2,
         p90=total * 1.4,
         known_expected=total * 0.4,
-        known_min=0,
-        known_max=0,
+        known_min=int(total * 0.2),
+        known_max=int(total * 0.5),
         unknown_expected=total * 0.6,
         estimated_total_cells=108,
         revealed_cells=10,
@@ -170,7 +171,9 @@ class BehaviorParityTests(unittest.TestCase):
             rankings=[
                 BidRanking(rank=1, player="2P", bid=1_250_000, player_verified=True),
                 BidRanking(rank=2, player="3P", bid=750_000, player_verified=True),
-                BidRanking(rank=3, player="我", bid=500_000, is_self=True, player_verified=True),
+                BidRanking(
+                    rank=3, player="我", bid=500_000, is_self=True, player_verified=True
+                ),
             ],
             my_bid=500_000,
         )
@@ -183,8 +186,86 @@ class BehaviorParityTests(unittest.TestCase):
             final_bid_state=final_state,
             venue="xingui",
         )
-        final_events = [e for e in acc.events if e.event_type == "final_bid" and not e.is_self]
-        self.assertEqual({e.seat: e.target_bid for e in final_events}, {2: 1_250_000, 3: 750_000})
+        final_events = [
+            e for e in acc.events if e.event_type == "final_bid" and not e.is_self
+        ]
+        self.assertEqual(
+            {e.seat: e.target_bid for e in final_events}, {2: 1_250_000, 3: 750_000}
+        )
+        self_events = [
+            e for e in acc.events if e.event_type == "final_bid" and e.is_self
+        ]
+        self.assertEqual({e.seat: e.target_bid for e in self_events}, {1: 500_000})
+
+    def test_final_bid_same_frame_sunk_delta_and_panel_emit_single_event(self) -> None:
+        acc = BehaviorAccountant()
+        chars = ["wanzhou", "kafka", "nangongyu", "yeshunguang"]
+        final_state = FinalBidState(
+            rankings=[
+                BidRanking(
+                    rank=1,
+                    player="我",
+                    bid=600_000,
+                    is_self=True,
+                    player_verified=True,
+                )
+            ],
+            rank_bid_values=[600_000],
+            my_bid=600_000,
+        )
+        acc.observe(
+            round_num=5,
+            phase="最终拍卖",
+            offers=[],
+            sunk_cost=600_000,
+            seat_characters=chars,
+            final_bid_state=final_state,
+        )
+        self_events = [
+            e for e in acc.events if e.event_type == "final_bid" and e.seat == 1
+        ]
+        self.assertEqual(len(self_events), 1)
+        self.assertEqual(self_events[0].target_bid, 600_000)
+
+    def test_snipe_crown_is_recorded_only_once_per_match(self) -> None:
+        acc = BehaviorAccountant()
+        chars = ["wanzhou", "kafka", "nangongyu", "yeshunguang"]
+        acc.observe(
+            round_num=2,
+            phase="线索购买",
+            offers=[],
+            sunk_cost=0,
+            seat_characters=chars,
+            snipe_seat=4,
+            venue="xingui",
+        )
+        # A cross-round re-read (different seat/round) must not double-book the
+        # globally unique 👑 snipe.
+        acc.observe(
+            round_num=3,
+            phase="抢拍阶段",
+            offers=[],
+            sunk_cost=0,
+            seat_characters=chars,
+            snipe_seat=2,
+            venue="xingui",
+        )
+        acc.observe(
+            round_num=5,
+            phase="最终拍卖",
+            offers=[],
+            sunk_cost=0,
+            seat_characters=chars,
+            snipe_seat=4,
+            venue="xingui",
+        )
+        events = [e for e in acc.events if e.event_type == "snipe_rush"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].seat, 4)
+        self.assertEqual(events[0].round_num, 2)
+        by_seat = {r.seat: r for r in acc.behavior_rows()}
+        self.assertEqual(by_seat[4].sniped_rounds, [2])
+        self.assertEqual(by_seat[2].sniped_rounds, [])
 
 
 class PolicyZeroBidDividendTests(unittest.TestCase):
@@ -194,7 +275,9 @@ class PolicyZeroBidDividendTests(unittest.TestCase):
             venue="fuhao",
             sunk_cost=50_000,
             final_bid_state=FinalBidState(
-                rankings=[BidRanking(rank=1, player="2P", bid=1_100_000, player_verified=True)],
+                rankings=[
+                    BidRanking(rank=1, player="2P", bid=1_100_000, player_verified=True)
+                ],
                 my_bid=0,
                 min_bid=600_000,
                 remaining_bids=5,
@@ -211,7 +294,9 @@ class PolicyZeroBidDividendTests(unittest.TestCase):
             venue="fuhao",
             sunk_cost=50_000,
             final_bid_state=FinalBidState(
-                rankings=[BidRanking(rank=1, player="2P", bid=4_100_000, player_verified=True)],
+                rankings=[
+                    BidRanking(rank=1, player="2P", bid=4_100_000, player_verified=True)
+                ],
                 my_bid=0,
                 min_bid=600_000,
                 remaining_bids=5,
@@ -236,6 +321,69 @@ class PolicyZeroBidDividendTests(unittest.TestCase):
         self.assertEqual(bs["detected_cells"], 5)
         self.assertEqual(bs["by_cell_size_counts"], {"4": 1, "1": 1})
         self.assertIsInstance(bs["by_cell_size"][4], dict)
+
+
+class LowFloorGuardV052Tests(unittest.TestCase):
+    def _pred(self, total: float, known_min: int) -> PredictionResult:
+        return _pred(total).model_copy(update={"known_min": known_min})
+
+    def test_zero_known_min_does_not_trigger_low_floor_guard(self) -> None:
+        econ = load_venue_economics("fuhao")
+        state = MatchState(
+            venue="fuhao",
+            sunk_cost=0,
+            final_bid_state=FinalBidState(
+                rankings=[
+                    BidRanking(rank=1, player="2P", bid=600_000, player_verified=True)
+                ],
+                my_bid=0,
+                min_bid=600_000,
+                remaining_bids=5,
+            ),
+        )
+        plan = plan_final_bid(self._pred(2_000_000, 0), state, econ)
+        self.assertNotIn("风控硬护栏触发", plan.reason)
+        self.assertEqual(plan.action, "raise")
+
+    def test_low_known_min_with_high_ev_triggers_guard_and_abandons(self) -> None:
+        econ = load_venue_economics("fuhao")
+        state = MatchState(
+            venue="fuhao",
+            sunk_cost=0,
+            final_bid_state=FinalBidState(
+                rankings=[
+                    BidRanking(rank=1, player="2P", bid=600_000, player_verified=True)
+                ],
+                my_bid=0,
+                min_bid=600_000,
+                remaining_bids=5,
+            ),
+        )
+        plan = plan_final_bid(self._pred(2_500_000, 50_000), state, econ)
+        self.assertEqual(plan.action, "abandon")
+        self.assertIn("风控硬护栏触发", plan.reason)
+        self.assertIn("风控警示", plan.instruction)
+        self.assertEqual(plan.increment, 0)
+
+
+class SnipeObservedCostTests(unittest.TestCase):
+    def test_zero_observed_cost_wins_over_economics_table(self) -> None:
+        econ = load_venue_economics("fuhao")
+        baseline = should_snipe(4, econ, 120_000, "very_high")
+        self.assertFalse(baseline.should_snipe)
+        observed = should_snipe(4, econ, 120_000, "very_high", observed_cost=0)
+        self.assertTrue(observed.should_snipe)
+        self.assertEqual(observed.cost, 0)
+        self.assertAlmostEqual(
+            observed.expected_value, observed.success_probability * 120_000
+        )
+
+    def test_negative_observed_cost_falls_back_to_table(self) -> None:
+        econ = load_venue_economics("fuhao")
+        fallback = should_snipe(2, econ, 2_000_000, "very_high", observed_cost=-1)
+        baseline = should_snipe(2, econ, 2_000_000, "very_high")
+        self.assertEqual(fallback.cost, baseline.cost)
+        self.assertEqual(fallback.expected_value, baseline.expected_value)
 
 
 if __name__ == "__main__":
