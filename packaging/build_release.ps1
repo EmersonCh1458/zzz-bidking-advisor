@@ -58,5 +58,17 @@ foreach ($ModelDir in $ModelDirs) {
 $CacheFile = Join-Path $TargetData "calibration_cache.json"
 if (Test-Path $CacheFile) { Remove-Item -Force $CacheFile }
 
+# Supplementary circular avatar variants are copied with data/ and must not be
+# dropped from the release package (they share slugs with data/characters).
+$VariantsDir = Join-Path $TargetData "characters_variants"
+if (-not (Test-Path $VariantsDir)) {
+    throw "Character avatar variants directory missing from release: $VariantsDir"
+}
+$VariantCount = @(Get-ChildItem -Path $VariantsDir -Filter "*.png" -File).Count
+if ($VariantCount -lt 25) {
+    throw "Expected at least 25 character avatar variant PNGs in release, found $VariantCount"
+}
+Write-Host "Character avatar variants packaged: $VariantCount PNGs"
+
 Compress-Archive -Path $DistDir -DestinationPath $ZipPath -Force
 Write-Host "Built release package: $ZipPath"

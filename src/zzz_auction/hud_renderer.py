@@ -121,10 +121,36 @@ def _fit_text(
     return (text[:lo] + ell) if lo > 0 else ""
 
 
+def _with_early_bid_cost_hint(
+    tail: str,
+    snipe: Dict[str, Any],
+    st: Dict[str, Any],
+) -> str:
+    """Append the observed early-bid cost during the R2~R4 snipe window."""
+    phase = str(st.get("phase") or "")
+    round_num = st.get("round_num")
+    try:
+        round_num = int(round_num) if round_num is not None else 0
+    except (TypeError, ValueError):
+        round_num = 0
+    if "抢拍阶段" in phase or not (2 <= round_num <= 4):
+        return tail
+    if snipe.get("triggered") or str(snipe.get("decision") or "") == "triggered":
+        return tail
+    cost = snipe.get("early_bid_cost")
+    if cost is None:
+        cost = st.get("early_bid_cost")
+    if cost is None:
+        return tail
+    hint = f"提前竞拍成本 {wan_short(cost)}"
+    return f"{tail} · {hint}" if tail else hint
+
+
 def _build_action(
     st: Dict[str, Any],
     advice: Optional[Dict[str, Any]],
     cap: Optional[Dict[str, Any]] = None,
+    pred: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str, str, str]:
     """Return ``(tone, tag, text, tail)`` where tone is good|bad|warn|idle."""
     cap = cap or {}
@@ -152,27 +178,52 @@ def _build_action(
         return ("idle", "观望", "当前阶段无操作建议", "")
 
     snipe = advice.get("snipe") or {}
-    if snipe and "抢拍" in str(st.get("phase") or ""):
-        label = str(snipe.get("label") or "抢拍评估")
-        prob = snipe.get("success_probability")
-        tail = f"成本 {wan_short(snipe.get('cost'))}"
-        if prob is not None:
-            tail += f" · 成功率 {round(float(prob) * 100)}%"
+    phase = str(st.get("phase") or "")
+    # 抢拍阶段 means the rush has already happened (the button is greyed out and
+    # the game is heading straight into the final auction). Never show a snipe
+    # recommendation ("watch whether an opponent snipes first") on that screen.
+    snipe_triggered = (
+        bool(snipe.get("triggered"))
+        or str(snipe.get("decision") or "") == "triggered"
+        or "抢拍阶段" in phase
+    )
+    if snipe_triggered:
+        pred_data = pred if isinstance(pred, dict) else {}
+        ev = pred_data.get("expected_total")
+        if ev is None:
+            ev = snipe.get("expected_total")
+        bid_cap = pred_data.get("recommended_bid_fair")
+        if bid_cap is None:
+            bid_cap = snipe.get("recommended_bid_fair")
+        tail_parts: List[str] = []
+        if ev is not None:
+            tail_parts.append(f"E[V] {wan(ev)}")
+        if bid_cap is not None:
+            tail_parts.append(f"建议上限 {wan(bid_cap)}")
+        tail = " · ".join(tail_parts) if tail_parts else "守住估值上限 · 谨慎出价"
         return (
-            str(snipe.get("tone") or "warn"),
-            label,
-            str(snipe.get("reason_short") or snipe.get("reason") or ""),
+            "warn",
+            "抢拍已触发",
+            "抢拍已触发 · 即将进入最终拍卖",
             tail,
         )
 
     fb = advice.get("final_bid") or {}
     fb_act = fb.get("action")
     if fb_act and fb_act != "wait":
-        target = f"目标 {wan(fb.get('target_bid'))}" if fb.get("target_bid") is not None else ""
+        target = (
+            f"目标 {wan(fb.get('target_bid'))}"
+            if fb.get("target_bid") is not None
+            else ""
+        )
         rem = fb.get("remaining_bids")
         quota = f" · 余{rem}/{fb.get('max_bids', 5)}" if rem is not None else ""
         s1_warn = bool((fb.get("system1_signal") or {}).get("warning"))
-        tone = "bad" if fb_act == "abandon" else ("warn" if (s1_warn and fb_act == "raise") else "good")
+        tone = (
+            "bad"
+            if fb_act == "abandon"
+            else ("warn" if (s1_warn and fb_act == "raise") else "good")
+        )
         tail = f"{target}{quota}".strip()
         if s1_warn:
             tail = f"{tail} · S1预警" if tail else "S1预警"
@@ -188,7 +239,9 @@ def _build_action(
             else:
                 inc_w = int(ppg.get("increment") or 0) // 10000
                 ppg_tag = f"PPG+{inc_w}w" if inc_w > 0 else "PPG加"
-            if ppg.get("s2_warning") == "overestimate" and not ppg.get("guard_triggered"):
+            if ppg.get("s2_warning") == "overestimate" and not ppg.get(
+                "guard_triggered"
+            ):
                 ppg_tag += "(高估)"
             tail = f"{tail} · {ppg_tag}" if tail else ppg_tag
         return (
@@ -202,11 +255,17 @@ def _build_action(
     ca_act = ca.get("action")
     if ca_act in ("bid", "pass", "locked"):
         card = f" #{ca['card_index']}" if ca.get("card_index") is not None else ""
+        ca_bid = (
+            ca.get("next_bid")
+            if ca.get("next_bid") is not None
+            else ca.get("current_bid")
+        )
         tail = (
-            f"现{wan_short(ca.get('current_bid'))}/WTP {wan_short(ca.get('max_wtp'))}"
+            f"需{wan_short(ca_bid)}/WTP {wan_short(ca.get('max_wtp'))}"
             if ca_act == "bid"
             else ""
         )
+        tail = _with_early_bid_cost_hint(tail, snipe, st)
         tone = "good" if ca_act == "bid" else ("warn" if ca_act == "locked" else "bad")
         tag = ("拍线索" if ca_act == "bid" else _ACTION_LABELS[ca_act]) + card
         return (tone, tag, str(ca.get("reason") or ""), tail)
@@ -215,7 +274,12 @@ def _build_action(
     cb_act = cb.get("action")
     if cb_act in ("buy", "skip"):
         card = f" #{cb['card_index']}" if cb.get("card_index") is not None else ""
-        tail = f"净+{wan_short(cb.get('net_gain'))}" if cb.get("net_gain") is not None else ""
+        tail = (
+            f"净+{wan_short(cb.get('net_gain'))}"
+            if cb.get("net_gain") is not None
+            else ""
+        )
+        tail = _with_early_bid_cost_hint(tail, snipe, st)
         tone = "good" if cb_act == "buy" else "bad"
         return (tone, _ACTION_LABELS[cb_act] + card, str(cb.get("reason") or ""), tail)
 
@@ -257,7 +321,9 @@ def render_hud_image(
     row2_h = px(44)
     draw.rectangle((1, 1, w - 2, row1_h), fill=(240, 180, 41, 12))
     draw.line((1, row1_h, w - 2, row1_h), fill=(36, 42, 49, 255), width=1)
-    draw.line((1, row1_h + row2_h, w - 2, row1_h + row2_h), fill=(36, 42, 49, 255), width=1)
+    draw.line(
+        (1, row1_h + row2_h, w - 2, row1_h + row2_h), fill=(36, 42, 49, 255), width=1
+    )
 
     st = payload.get("state") or {}
     pred = payload.get("prediction")
@@ -295,12 +361,14 @@ def render_hud_image(
     draw.ellipse((x, cy1 - dot_r, x + dot_r * 2, cy1 + dot_r), fill=dot_col)
     x += dot_r * 2 + px(6)
 
-    venues = {v.get("id"): v.get("name") for v in meta.get("venues") or [] if isinstance(v, dict)}
+    venues = {
+        v.get("id"): v.get("name")
+        for v in meta.get("venues") or []
+        if isinstance(v, dict)
+    }
     cur_venue = meta.get("venue") or st.get("venue") or ""
     venue_name = (
-        ((advice or {}).get("venue") or {}).get("name")
-        or venues.get(cur_venue)
-        or "—"
+        ((advice or {}).get("venue") or {}).get("name") or venues.get(cur_venue) or "—"
     )
     vw = int(draw.textlength(venue_name, font=f_venue)) + px(10)
     draw.rounded_rectangle(
@@ -339,7 +407,12 @@ def render_hud_image(
     phase_fit = _fit_text(draw, phase_text, f_phase, w - x - alert_w - px(14))
     draw.text((x, px(8)), phase_fit, font=f_phase, fill=(199, 208, 219, 255))
     if alert_fit:
-        draw.text((w - alert_w - px(8), px(8)), alert_fit, font=f_alert, fill=(251, 191, 36, 255))
+        draw.text(
+            (w - alert_w - px(8), px(8)),
+            alert_fit,
+            font=f_alert,
+            fill=(251, 191, 36, 255),
+        )
 
     # ---------- Row 2 ----------
     y2 = row1_h + px(4)
@@ -354,12 +427,21 @@ def render_hud_image(
         vals = [int(counts.get(str(q), counts.get(q, 0)) or 0) for q in (1, 2, 3, 4, 5)]
         total_cnt = sum(vals)
         profit = db.get("winner_profit")
-        p_col = (239, 68, 68, 255) if (profit is not None and profit < 0) else (61, 220, 132, 255)
+        p_col = (
+            (239, 68, 68, 255)
+            if (profit is not None and profit < 0)
+            else (61, 220, 132, 255)
+        )
         cols = [
             ("实际总价值", wan(db.get("box_value")), (240, 180, 41, 255), f_val),
             ("获拍者开销", wan(db.get("winner_cost")), (125, 211, 252, 255), f_val),
             ("获拍者净利", wan(profit), p_col, f_val),
-            ("品质 C/B/A/S/Z", "·".join(map(str, vals)) if total_cnt > 0 else "未识别", (154, 166, 180, 255), f_val_dim),
+            (
+                "品质 C/B/A/S/Z",
+                "·".join(map(str, vals)) if total_cnt > 0 else "未识别",
+                (154, 166, 180, 255),
+                f_val_dim,
+            ),
         ]
     else:
         cl = st.get("clues") or {}
@@ -373,16 +455,35 @@ def render_hud_image(
         else:
             ref_txt = "--"
         cols = [
-            ("期望总价值", wan(pred["expected_total"]) if pred else "--", (240, 180, 41, 255), f_val),
-            ("P25 ~ P75", f"{wan_short(pred['p25'])}~{wan_short(pred['p75'])}" if pred else "--", (125, 211, 252, 255), f_val),
-            ("建议上限", wan(pred["recommended_bid_fair"]) if pred else "--", (61, 220, 132, 255), f_val),
+            (
+                "期望总价值",
+                wan(pred["expected_total"]) if pred else "--",
+                (240, 180, 41, 255),
+                f_val,
+            ),
+            (
+                "P25 ~ P75",
+                f"{wan_short(pred['p25'])}~{wan_short(pred['p75'])}" if pred else "--",
+                (125, 211, 252, 255),
+                f_val,
+            ),
+            (
+                "建议上限",
+                wan(pred["recommended_bid_fair"]) if pred else "--",
+                (61, 220, 132, 255),
+                f_val,
+            ),
             ("整盒参考区间", ref_txt, (154, 166, 180, 255), f_val_dim),
         ]
 
     for idx, (k_txt, v_txt, v_col, v_font) in enumerate(cols):
         cx = px(8) + idx * col_w
         if idx > 0:
-            draw.line((cx, row1_h + px(5), cx, row1_h + row2_h - px(5)), fill=(36, 42, 49, 255), width=1)
+            draw.line(
+                (cx, row1_h + px(5), cx, row1_h + row2_h - px(5)),
+                fill=(36, 42, 49, 255),
+                width=1,
+            )
         pad_l = px(6) if idx > 0 else 0
         k_fit = _fit_text(draw, k_txt, f_lbl, col_w - pad_l - px(3))
         v_fit = _fit_text(draw, v_txt, v_font, col_w - pad_l - px(3))
@@ -390,23 +491,56 @@ def render_hud_image(
         draw.text((cx + pad_l, y2 + px(13)), v_fit, font=v_font, fill=v_col)
 
     ix = px(8) + 4 * col_w
-    draw.line((ix, row1_h + px(5), ix, row1_h + row2_h - px(5)), fill=(36, 42, 49, 255), width=1)
+    draw.line(
+        (ix, row1_h + px(5), ix, row1_h + row2_h - px(5)),
+        fill=(36, 42, 49, 255),
+        width=1,
+    )
     if cap.get("last_error"):
-        err_fit = _fit_text(draw, "⚠ " + str(cap["last_error"]), f_intel, intel_w - px(8))
-        draw.text((ix + px(6), y2 + px(7)), err_fit, font=f_intel, fill=(251, 191, 36, 255))
+        err_fit = _fit_text(
+            draw, "⚠ " + str(cap["last_error"]), f_intel, intel_w - px(8)
+        )
+        draw.text(
+            (ix + px(6), y2 + px(7)), err_fit, font=f_intel, fill=(251, 191, 36, 255)
+        )
     elif debrief_mode:
         db = st["debrief"]
         counts = db.get("quality_counts") or {}
-        total_cnt = sum(int(counts.get(str(q), counts.get(q, 0)) or 0) for q in (1, 2, 3, 4, 5))
+        total_cnt = sum(
+            int(counts.get(str(q), counts.get(q, 0)) or 0) for q in (1, 2, 3, 4, 5)
+        )
         conf = db.get("quality_counts_confidence")
         conf_txt = (
             "✓ 与盘面一致"
             if conf == "high"
-            else ("⚠ 不一致仅参考" if conf == "low" else ("置信度未知" if total_cnt > 0 else "⚠ 盘点失败"))
+            else (
+                "⚠ 不一致仅参考"
+                if conf == "low"
+                else ("置信度未知" if total_cnt > 0 else "⚠ 盘点失败")
+            )
         )
-        i_col = (251, 191, 36, 255) if (conf == "low" or total_cnt == 0) else (147, 161, 179, 255)
-        draw.text((ix + px(6), y2 + px(2)), _fit_text(draw, f"品质盘点 {total_cnt}件" if total_cnt > 0 else "品质盘点 --", f_intel, intel_w - px(8)), font=f_intel, fill=(214, 222, 232, 255))
-        draw.text((ix + px(6), y2 + px(16)), _fit_text(draw, conf_txt, f_intel, intel_w - px(8)), font=f_intel, fill=i_col)
+        i_col = (
+            (251, 191, 36, 255)
+            if (conf == "low" or total_cnt == 0)
+            else (147, 161, 179, 255)
+        )
+        draw.text(
+            (ix + px(6), y2 + px(2)),
+            _fit_text(
+                draw,
+                f"品质盘点 {total_cnt}件" if total_cnt > 0 else "品质盘点 --",
+                f_intel,
+                intel_w - px(8),
+            ),
+            font=f_intel,
+            fill=(214, 222, 232, 255),
+        )
+        draw.text(
+            (ix + px(6), y2 + px(16)),
+            _fit_text(draw, conf_txt, f_intel, intel_w - px(8)),
+            font=f_intel,
+            fill=i_col,
+        )
     else:
         n_items = len(st.get("board_items") or [])
         cl = st.get("clues") or {}
@@ -416,13 +550,29 @@ def render_hud_image(
             + len(cl.get("by_cell_size") or {})
             + (1 if cl.get("total_items") is not None else 0)
         )
-        kr = f"{wan_short(pred['known_min'])}~{wan_short(pred['known_max'])}" if pred else "--"
-        draw.text((ix + px(6), y2 + px(2)), _fit_text(draw, f"已露 {n_items} · 线索 {n_clue}", f_intel, intel_w - px(8)), font=f_intel, fill=(214, 222, 232, 255))
-        draw.text((ix + px(6), y2 + px(16)), _fit_text(draw, f"明牌 {kr}", f_intel, intel_w - px(8)), font=f_intel, fill=(147, 161, 179, 255))
+        kr = (
+            f"{wan_short(pred['known_min'])}~{wan_short(pred['known_max'])}"
+            if pred
+            else "--"
+        )
+        draw.text(
+            (ix + px(6), y2 + px(2)),
+            _fit_text(
+                draw, f"已露 {n_items} · 线索 {n_clue}", f_intel, intel_w - px(8)
+            ),
+            font=f_intel,
+            fill=(214, 222, 232, 255),
+        )
+        draw.text(
+            (ix + px(6), y2 + px(16)),
+            _fit_text(draw, f"明牌 {kr}", f_intel, intel_w - px(8)),
+            font=f_intel,
+            fill=(147, 161, 179, 255),
+        )
 
     # ---------- Row 3 ----------
     y3 = row1_h + row2_h
-    tone, tag_txt, act_txt, tail_txt = _build_action(st, advice, cap)
+    tone, tag_txt, act_txt, tail_txt = _build_action(st, advice, cap, pred)
     tone_colors = {
         "good": ((61, 220, 132, 255), (61, 220, 132, 36), (61, 220, 132, 110)),
         "bad": ((239, 68, 68, 255), (239, 68, 68, 36), (239, 68, 68, 110)),
@@ -448,6 +598,11 @@ def render_hud_image(
     act_fit = _fit_text(draw, act_txt, f_act, w - tx - tail_w - px(14))
     draw.text((tx, y3 + px(6)), act_fit, font=f_act, fill=(232, 238, 245, 255))
     if tail_fit:
-        draw.text((w - tail_w - px(8), y3 + px(7)), tail_fit, font=f_alert, fill=(147, 161, 179, 255))
+        draw.text(
+            (w - tail_w - px(8), y3 + px(7)),
+            tail_fit,
+            font=f_alert,
+            fill=(147, 161, 179, 255),
+        )
 
     return img

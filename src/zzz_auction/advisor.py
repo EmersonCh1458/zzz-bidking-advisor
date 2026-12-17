@@ -809,7 +809,13 @@ def advise_clue_auction(
             **_route_fields(route, jev_result),
         }
 
-    current = int(target.current_bid or target.high_bid or target.price or 0)
+    current_high = int(target.current_bid or target.high_bid or 0)
+    next_bid_raw = int(target.next_bid or target.price or 0)
+    bid_cost = (
+        next_bid_raw
+        if (next_bid_raw > current_high or current_high <= 0)
+        else current_high
+    )
     pool_factor = clue_pool_information_factor(state.round_num)
     outline_eig, outline_notes = _outline_clue_eig(state, prediction, target, cons)
     structured_eig, structured_notes = _structured_clue_eig(
@@ -834,14 +840,21 @@ def advise_clue_auction(
         1.15 if any(p.character_slug == "fioni" for p in state.players) else 1.0
     )
     wtp = clue_max_wtp(
-        prediction, current, uplift, left, aggression, character_bonus=0.0
+        prediction, bid_cost, uplift, left, aggression, character_bonus=0.0
     )
-    opportunity = clue_lock_opportunity_cost(current, uplift, left, aggression)
-    action = "bid" if current <= wtp else "pass"
-    reason = (
-        f"当前最高价 {current:,}，Max WTP {wtp:,.0f}；"
-        f"锁仓机会成本约 {opportunity:,.0f}，剩余 {left} 轮"
-    )
+    opportunity = clue_lock_opportunity_cost(bid_cost, uplift, left, aggression)
+    action = "bid" if bid_cost <= wtp else "pass"
+    if current_high > 0 and bid_cost > current_high:
+        reason = (
+            f"下一手需出 {bid_cost:,}（当前最高 {current_high:,}），"
+            f"Max WTP {wtp:,.0f}；"
+            f"锁仓机会成本约 {opportunity:,.0f}，剩余 {left} 轮"
+        )
+    else:
+        reason = (
+            f"当前最高价 {current_high:,}，Max WTP {wtp:,.0f}；"
+            f"锁仓机会成本约 {opportunity:,.0f}，剩余 {left} 轮"
+        )
     if cons.auction_win_bonus_full_items:
         reason += (
             f"；赛维里安每次拍得额外 {cons.auction_win_bonus_full_items} 件完整物品"
@@ -881,7 +894,8 @@ def advise_clue_auction(
     return {
         "action": action,
         "card_index": target.card_index,
-        "current_bid": current,
+        "current_bid": current_high or bid_cost,
+        "next_bid": bid_cost,
         "max_wtp": round(wtp, 1),
         "opportunity_cost": round(opportunity, 1),
         "expected_uplift": round(uplift, 1),
@@ -967,7 +981,10 @@ def _phase_banner(state: MatchState, economics: VenueEconomics) -> str:
         pieces.append(f"{state.countdown_sec:.0f}s")
     if state.sunk_cost:
         pieces.append(f"已投入 {state.sunk_cost:,}")
-    if state.round_num >= 2 and state.round_num <= 4:
+    snipe_phase = "抢拍阶段" in phase
+    if snipe_phase:
+        pieces.append("抢拍已触发 · 即将进入最终拍卖")
+    elif state.round_num >= 2 and state.round_num <= 4:
         pieces.append("抢拍窗口：全局仅 1 次")
     return "｜".join(pieces)
 
@@ -1032,9 +1049,10 @@ def build_advice(
             clue_auction = max(
                 bid_rows,
                 key=lambda row: (
-                    float(row.get("max_wtp", 0.0)) - float(row.get("current_bid", 0.0)),
+                    float(row.get("max_wtp", 0.0))
+                    - float(row.get("next_bid") or row.get("current_bid") or 0.0),
                     float(row.get("expected_uplift", 0.0))
-                    - float(row.get("current_bid", 0.0)),
+                    - float(row.get("next_bid") or row.get("current_bid") or 0.0),
                     -int(row.get("card_index") or 0),
                 ),
             )
@@ -1042,7 +1060,8 @@ def build_advice(
             clue_auction = max(
                 unlocked,
                 key=lambda row: (
-                    float(row.get("max_wtp", 0.0)) - float(row.get("current_bid", 0.0)),
+                    float(row.get("max_wtp", 0.0))
+                    - float(row.get("next_bid") or row.get("current_bid") or 0.0),
                     -int(row.get("card_index") or 0),
                 ),
             )
@@ -1129,7 +1148,8 @@ def build_advice(
     ]
 
     snipe = None
-    if not settlement and 2 <= state.round_num <= 4:
+    snipe_phase = "抢拍阶段" in str(state.phase or "")
+    if not settlement and (2 <= state.round_num <= 4 or snipe_phase):
         snipe_candidates = ["medium"]
         for row in opponent_intel:
             if row.snipe_risk in THREAT_RANK:
@@ -1141,33 +1161,63 @@ def build_advice(
         snipe_threat_level = max(
             snipe_candidates, key=lambda lvl: THREAT_RANK.get(lvl, 1)
         )
-        already_sniped = any(
-            str(getattr(event, "event_type", "")) == "snipe_rush"
-            and bool(getattr(event, "is_self", False))
-            and int(getattr(event, "round_num", 0) or 0) == int(state.round_num)
-            for event in state.events or []
-        ) or any(
-            int(getattr(row, "seat", 0) or 0) == 1
-            and int(state.round_num) in (getattr(row, "sniped_rounds", []) or [])
-            for row in state.behavior or []
+        # Snipe is a single global opportunity: any seat's snipe_rush / sniped
+        # record burns it, and the 抢拍阶段 overlay means the snipe has already
+        # happened and we are heading straight into the final auction.
+        already_sniped = (
+            snipe_phase
+            or any(
+                str(getattr(event, "event_type", "")) == "snipe_rush"
+                for event in state.events or []
+            )
+            or any(
+                int(round_num)
+                in {int(value) for value in (getattr(row, "sniped_rounds", []) or [])}
+                for row in state.behavior or []
+                for round_num in [state.round_num]
+            )
         )
-        decision = should_snipe(
-            state.round_num,
-            econ,
-            prediction.p50 * 0.25,
-            snipe_threat_level,
-            already_sniped=already_sniped,
-            outline_risk=outline_risk,
-            observed_cost=state.early_bid_cost,
-        )
-        snipe = {
-            "should_snipe": decision.should_snipe,
-            "cost": decision.cost,
-            "success_probability": round(decision.success_probability, 2),
-            "expected_value": round(decision.expected_value, 2),
-            "reason": decision.reason,
-            **snipe_decision_label(decision),
-        }
+        expected_total = round(float(prediction.expected_total), 0)
+        recommended_cap = round(float(prediction.recommended_bid_fair), 0)
+        if already_sniped:
+            triggered_note = "抢拍已触发 · 即将进入最终拍卖"
+            snipe = {
+                "triggered": True,
+                "should_snipe": False,
+                "decision": "triggered",
+                "label": "抢拍已触发",
+                "tone": "warn",
+                "cost": int(state.early_bid_cost or 0),
+                "early_bid_cost": state.early_bid_cost,
+                "success_probability": 0.0,
+                "expected_value": 0.0,
+                "reason": triggered_note,
+                "reason_short": triggered_note,
+                "expected_total": expected_total,
+                "recommended_bid_fair": recommended_cap,
+            }
+        else:
+            decision = should_snipe(
+                state.round_num,
+                econ,
+                prediction.p50 * 0.25,
+                snipe_threat_level,
+                already_sniped=already_sniped,
+                outline_risk=outline_risk,
+                observed_cost=state.early_bid_cost,
+            )
+            snipe = {
+                "triggered": False,
+                "should_snipe": decision.should_snipe,
+                "cost": decision.cost,
+                "early_bid_cost": state.early_bid_cost,
+                "success_probability": round(decision.success_probability, 2),
+                "expected_value": round(decision.expected_value, 2),
+                "reason": decision.reason,
+                "expected_total": expected_total,
+                "recommended_bid_fair": recommended_cap,
+                **snipe_decision_label(decision),
+            }
 
     blockers: List[str] = []
     if profile and cons.notes:

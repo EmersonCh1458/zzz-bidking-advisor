@@ -129,6 +129,16 @@ class DebriefAndSettlementFixTests(unittest.TestCase):
             self.assertTrue(ok)
             row = json.loads(log_path.read_text(encoding="utf-8").strip())
             self.assertEqual(row["final_advice"]["final_bid"]["ppg_shadow"], shadow)
+            self.assertEqual(
+                row["last_auction_bid"],
+                {
+                    "action": "raise",
+                    "target_bid": 2_500_000,
+                    "increment": None,
+                    "instruction": "继续加价",
+                    "remaining_bids": 2,
+                },
+            )
 
     def test_debrief_polling_interval_speeds_up_and_restores(self) -> None:
         engine = AppEngine()
@@ -241,6 +251,42 @@ class AnalyzePlaytestFilterTests(unittest.TestCase):
         self.assertIn("MAE: 500,000", out)
         self.assertIn("平均绝对百分比误差: 20.00%", out)
         self.assertIn("平均总价 2,500,000", out)
+
+    def test_analyze_playtest_summarizes_ppg_shadow_and_agreement(self) -> None:
+        mod = _load_analyze_playtest()
+        rows = [
+            {
+                "match_id": "m_ppg_1",
+                "venue": "xingui",
+                "ground_truth": {"box_value": 3_000_000, "is_complete": True, "player_pnls": {1: 1, 2: -1}},
+                "final_advice": {
+                    "final_bid": {
+                        "action": "wait",
+                        "ppg_shadow": {"action": "raise", "guard_triggered": False, "s2_warning": ""},
+                        "last_auction_bid": {"action": "raise", "target_bid": 2_500_000},
+                    }
+                },
+            },
+            {
+                "match_id": "m_ppg_2",
+                "venue": "fuhao",
+                "ground_truth": {"box_value": 8_000_000, "is_complete": True, "player_pnls": {1: 1, 2: -1}},
+                "final_advice": {
+                    "final_bid": {
+                        "action": "wait",
+                        "ppg_shadow": {"action": "abandon", "guard_triggered": True, "s2_warning": "overestimate"},
+                        "last_auction_bid": {"action": "raise", "target_bid": 7_000_000},
+                    }
+                },
+            },
+        ]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            mod.summarize(rows)
+        out = buf.getvalue()
+        self.assertIn("有效局数: 2 (abandon=1, raise=1)", out)
+        self.assertIn("低保底护栏触发: 1", out)
+        self.assertIn("与终局主建议动作一致: 1 / 2 (50.0%)", out)
 
 
 if __name__ == "__main__":

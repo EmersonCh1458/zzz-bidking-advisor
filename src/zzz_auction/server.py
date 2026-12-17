@@ -474,6 +474,19 @@ class AppEngine:
             run_id=self._run_id,
             fallback=fallback,
         )
+        prior_fb = (
+            (self._final_advice or {}).get("final_bid")
+            if isinstance(self._final_advice, dict)
+            else None
+        )
+        if isinstance(prior_fb, dict) and prior_fb.get("action") is not None:
+            row["last_auction_bid"] = {
+                "action": prior_fb.get("action"),
+                "target_bid": prior_fb.get("target_bid"),
+                "increment": prior_fb.get("increment"),
+                "instruction": prior_fb.get("instruction"),
+                "remaining_bids": prior_fb.get("remaining_bids"),
+            }
         target = default_settlement_path()
         env_enabled = bool(str(os.environ.get("ZZZ_SETTLEMENT_LOG", "")).strip())
         cfg = load_config()

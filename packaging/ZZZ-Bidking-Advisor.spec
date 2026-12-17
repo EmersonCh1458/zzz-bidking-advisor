@@ -15,7 +15,9 @@ MODELS = ROOT / "data" / "models"
 STATIC = ROOT / "src" / "zzz_auction" / "static"
 
 # Keep the ONNX weights as the single internal copy.  ``data/models`` is
-# intentionally not copied beside the exe by build_release.ps1.
+# intentionally not copied beside the exe by build_release.ps1.  The rest of
+# ``data/`` (including ``characters/`` and ``characters_variants/``) is copied
+# recursively beside the executable by build_release.ps1.
 datas = [
     (str(STATIC), "zzz_auction/static"),
     (str(MODELS / "jev_student_int8.onnx"), "data/models"),

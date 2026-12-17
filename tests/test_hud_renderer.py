@@ -36,6 +36,92 @@ def test_build_action_surfaces_capture_state_before_stale_advice():
     assert "等待进入拍卖界面" in text
 
 
+def test_build_action_triggers_defensive_prompt_in_snipe_phase():
+    st = {"in_auction": True, "round_num": 4, "phase": "抢拍阶段"}
+    advice = {
+        "snipe": {
+            "triggered": True,
+            "decision": "triggered",
+            "label": "抢拍已触发",
+            "should_snipe": False,
+            "reason": "抢拍已触发 · 即将进入最终拍卖",
+            "expected_total": 3_000_000,
+            "recommended_bid_fair": 2_600_000,
+        }
+    }
+
+    tone, tag, text, tail = _build_action(
+        st,
+        advice,
+        {"running": True},
+        {"expected_total": 3_000_000, "recommended_bid_fair": 2_600_000},
+    )
+    assert (tone, tag) == ("warn", "抢拍已触发")
+    assert text == "抢拍已触发 · 即将进入最终拍卖"
+    assert "E[V]" in tail and "建议上限" in tail
+    assert "先观察" not in f"{tag}{text}{tail}"
+
+
+def test_build_action_keeps_r2_snipe_cost_hint_with_clue_action():
+    st = {"in_auction": True, "round_num": 2, "phase": "公共线索"}
+    advice = {
+        "snipe": {
+            "triggered": False,
+            "decision": "wait",
+            "early_bid_cost": 250_000,
+            "should_snipe": False,
+        },
+        "clue_buy": {
+            "action": "buy",
+            "card_index": 1,
+            "reason": "高性价比线索",
+            "net_gain": 120_000,
+        },
+    }
+
+    tone, tag, text, tail = _build_action(st, advice, {"running": True})
+    assert (tone, tag) == ("good", "买线索 #1")
+    assert text == "高性价比线索"
+    assert "提前竞拍成本 25万" in tail
+    assert "先观察" not in tail
+
+
+def test_build_action_shows_next_bid_cost_for_clue_auction():
+    st = {"in_auction": True, "round_num": 3, "phase": "线索拍卖"}
+    advice = {
+        "clue_auction": {
+            "action": "bid",
+            "card_index": 1,
+            "current_bid": 8_000,
+            "next_bid": 12_000,
+            "max_wtp": 30_000,
+            "reason": "下一手需出 12,000（当前最高 8,000）",
+        }
+    }
+
+    tone, tag, text, tail = _build_action(st, advice, {"running": True})
+    assert (tone, tag) == ("good", "拍线索 #1")
+    assert "12,000" in text
+    assert tail == "需1万/WTP 3万"
+
+
+def test_build_action_falls_back_to_current_bid_without_next_bid():
+    st = {"in_auction": True, "round_num": 3, "phase": "线索拍卖"}
+    advice = {
+        "clue_auction": {
+            "action": "bid",
+            "card_index": 2,
+            "current_bid": 15_000,
+            "max_wtp": 20_000,
+            "reason": "当前最高价 15,000",
+        }
+    }
+
+    _, tag, _, tail = _build_action(st, advice, {"running": True})
+    assert tag == "拍线索 #2"
+    assert tail == "需2万/WTP 2万"
+
+
 def test_winutil_enable_dpi_awareness_is_safe():
     from zzz_auction import winutil
 

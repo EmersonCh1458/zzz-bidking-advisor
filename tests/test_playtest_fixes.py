@@ -339,15 +339,21 @@ class ReferenceScopeTests(unittest.TestCase):
 
         self.assertEqual(result.expected_total, base.expected_total)
         self.assertEqual(result.p10, base.p10)
-        self.assertTrue(any("参考区间异常" in note for note in result.notes), result.notes)
-        self.assertFalse(any("整盒参考下限" in note for note in result.notes), result.notes)
+        self.assertTrue(
+            any("参考区间异常" in note for note in result.notes), result.notes
+        )
+        self.assertFalse(
+            any("整盒参考下限" in note for note in result.notes), result.notes
+        )
 
     def test_negative_reference_bound_is_ignored(self):
         base = self.predict()
         result = self.predict(ref_min=-1, ref_max=5_000_000)
 
         self.assertEqual(result.expected_total, base.expected_total)
-        self.assertTrue(any("参考区间异常" in note for note in result.notes), result.notes)
+        self.assertTrue(
+            any("参考区间异常" in note for note in result.notes), result.notes
+        )
 
 
 class ReferenceScopeUiTests(unittest.TestCase):
@@ -425,6 +431,54 @@ class HudInstructionTests(unittest.TestCase):
         index = (self.STATIC / "index.html").read_text(encoding="utf-8")
         self.assertIn("fb.target_bid", index)
         self.assertIn("fb.press_path", index)
+        self.assertIn("抢拍已触发 · 即将进入最终拍卖", index)
+        self.assertIn("建议上限", index)
+
+    @unittest.skipUnless(
+        shutil.which("node"), "node is required for the HUD render harness"
+    )
+    def test_hud_triggered_snipe_phase_shows_defense_not_wait(self):
+        triggered = self._payload(
+            {
+                "venue": {"key": "fuhao", "name": "富豪场"},
+                "round": 4,
+                "phase": "抢拍阶段",
+                "phase_banner": "富豪场｜R4｜抢拍阶段｜抢拍已触发 · 即将进入最终拍卖",
+                "alerts": [],
+                "clue_buy": {"action": "wait"},
+                "clue_auction": {"action": "wait"},
+                "final_bid": {"action": "wait", "instruction": "等待最终拍卖识别"},
+                "snipe": {
+                    "triggered": True,
+                    "decision": "triggered",
+                    "label": "抢拍已触发",
+                    "tone": "warn",
+                    "should_snipe": False,
+                    "cost": 200_000,
+                    "early_bid_cost": 200_000,
+                    "success_probability": 0.0,
+                    "reason": "抢拍已触发 · 即将进入最终拍卖",
+                    "reason_short": "抢拍已触发 · 即将进入最终拍卖",
+                    "expected_total": 3_000_000,
+                    "recommended_bid_fair": 2_600_000,
+                },
+            },
+            round_num=4,
+            phase="抢拍阶段",
+        )
+        (out,) = self._render([triggered])
+        self.assertEqual(out["actTag"]["textContent"], "抢拍已触发")
+        self.assertIn("抢拍已触发 · 即将进入最终拍卖", out["actText"]["textContent"])
+        self.assertIn("E[V]", out["actTail"]["textContent"])
+        self.assertIn("建议上限", out["actTail"]["textContent"])
+        self.assertEqual(out["actionRow"]["className"], "row3 warn")
+        self.assertFalse(out["snipe"]["hidden"])
+        self.assertEqual(out["snipe"]["textContent"], "抢拍已触发")
+        rendered = json.dumps(out, ensure_ascii=False)
+        self.assertNotIn("先观察", rendered)
+        self.assertNotIn("观望抢拍", rendered)
+        self.assertNotIn("放弃抢拍", rendered)
+        self.assertNotIn("建议抢拍", rendered)
 
     @staticmethod
     def _payload(advice, **state):

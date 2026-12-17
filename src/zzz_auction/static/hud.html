@@ -210,8 +210,27 @@ function pressText(path) {
 // payload carries every phase's block at once, so the selection follows the
 // engine's own decision (a concrete action) rather than the OCR'd phase name,
 // which is the field that goes wrong most often.
-function buildAction(advice) {
+function buildAction(advice, st, pred) {
   if (!advice) return null;
+
+  const sn = advice.snipe || {};
+  const phase = String((st && st.phase) || "");
+  const snipeTriggered = !!(sn.triggered || sn.decision === "triggered" || phase.includes("抢拍阶段"));
+  if (snipeTriggered) {
+    const ev = pred && pred.expected_total != null ? pred.expected_total : sn.expected_total;
+    const bidCap = pred && pred.recommended_bid_fair != null
+      ? pred.recommended_bid_fair : sn.recommended_bid_fair;
+    const defense = [];
+    if (ev != null) defense.push(`E[V] ${wan(ev)}`);
+    if (bidCap != null) defense.push(`建议上限 ${wan(bidCap)}`);
+    return {
+      cls: "warn",
+      tag: "抢拍已触发",
+      text: "抢拍已触发 · 即将进入最终拍卖",
+      tail: defense.length ? defense.join(" · ") : "守住估值上限 · 谨慎出价",
+      title: sn.reason || "抢拍已触发 · 即将进入最终拍卖",
+    };
+  }
 
   const fb = advice.final_bid || {};
   if (fb.action && fb.action !== "wait") {
@@ -231,9 +250,14 @@ function buildAction(advice) {
   const ca = advice.clue_auction || {};
   if (ca.action === "bid" || ca.action === "pass" || ca.action === "locked") {
     const card = ca.card_index != null ? ` #${ca.card_index}` : "";
-    const tail = ca.action === "bid"
-      ? `现价 ${wanShort(ca.current_bid)} · WTP ${wanShort(ca.max_wtp)}`
+    const caBid = ca.next_bid != null ? ca.next_bid : ca.current_bid;
+    let tail = ca.action === "bid"
+      ? `需 ${wanShort(caBid)} · WTP ${wanShort(ca.max_wtp)}`
       : "";
+    if (sn.early_bid_cost != null) {
+      tail = tail ? `${tail} · 提前竞拍成本 ${wanShort(sn.early_bid_cost)}`
+        : `提前竞拍成本 ${wanShort(sn.early_bid_cost)}`;
+    }
     return {
       cls: ca.action === "bid" ? "good" : (ca.action === "locked" ? "warn" : "bad"),
       tag: (ca.action === "bid" ? "拍线索" : ACTION_LABELS[ca.action]) + card,
@@ -246,23 +270,28 @@ function buildAction(advice) {
   const cb = advice.clue_buy || {};
   if (cb.action === "buy" || cb.action === "skip") {
     const card = cb.card_index != null ? ` #${cb.card_index}` : "";
+    let tail = cb.net_gain != null ? `净增益 ${wanShort(cb.net_gain)}` : "";
+    if (sn.early_bid_cost != null) {
+      tail = tail ? `${tail} · 提前竞拍成本 ${wanShort(sn.early_bid_cost)}`
+        : `提前竞拍成本 ${wanShort(sn.early_bid_cost)}`;
+    }
     return {
       cls: cb.action === "buy" ? "good" : "bad",
       tag: ACTION_LABELS[cb.action] + card,
       text: cb.reason || "",
-      tail: cb.net_gain != null ? `净增益 ${wanShort(cb.net_gain)}` : "",
+      tail,
       title: cb.reason || "",
     };
   }
   return null;
 }
 
-function renderAction(st, advice) {
+function renderAction(st, advice, pred) {
   const row = document.getElementById("actionRow");
   const tag = document.getElementById("actTag");
   const text = document.getElementById("actText");
   const tail = document.getElementById("actTail");
-  const act = buildAction(advice);
+  const act = buildAction(advice, st, pred);
   if (isDebriefState(st)) {
     const db = st.debrief;
     const note = (advice && advice.final_bid && advice.final_bid.instruction) || "";
@@ -297,11 +326,17 @@ function renderAction(st, advice) {
   const snipeEl = document.getElementById("snipe");
   if (sn) {
     snipeEl.hidden = false;
-    snipeEl.className = "snipe" + (sn.should_snipe ? " on" : "");
-    snipeEl.textContent = sn.should_snipe
-      ? `⚡抢拍 ${wanShort(sn.cost)} · ${Math.round((sn.success_probability || 0) * 100)}%`
-      : "抢拍不宜";
-    snipeEl.title = sn.reason || "";
+    if (sn.triggered || sn.decision === "triggered") {
+      snipeEl.className = "snipe on";
+      snipeEl.textContent = "抢拍已触发";
+      snipeEl.title = sn.reason || "抢拍已触发 · 即将进入最终拍卖";
+    } else {
+      snipeEl.className = "snipe" + (sn.should_snipe ? " on" : "");
+      snipeEl.textContent = sn.should_snipe
+        ? `⚡抢拍 ${wanShort(sn.cost)} · ${Math.round((sn.success_probability || 0) * 100)}%`
+        : "抢拍不宜";
+      snipeEl.title = sn.reason || "";
+    }
   } else {
     snipeEl.hidden = true;
     snipeEl.textContent = "";
@@ -430,7 +465,7 @@ function render(d) {
     document.getElementById("bid").className = "green";
   }
 
-  renderAction(st, advice);
+  renderAction(st, advice, pred);
 
   const isFinal = st.phase === "最终拍卖" || st.phase === "出价阶段" || Number(st.round_num) >= 5;
   POLL_MS = isFinal ? 250 : 700;

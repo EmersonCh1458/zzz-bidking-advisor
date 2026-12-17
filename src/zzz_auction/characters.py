@@ -22,6 +22,7 @@ from .paths import resource_root
 DATA_DIR = resource_root() / "data"
 DEFAULT_CHARACTERS_JSON = DATA_DIR / "characters.json"
 DEFAULT_AVATAR_DIR = DATA_DIR / "characters"
+DEFAULT_VARIANTS_DIR = DATA_DIR / "characters_variants"
 
 
 @dataclass
@@ -359,13 +360,61 @@ def _avatar_signature(gray: np.ndarray) -> np.ndarray:
     return resized / norm if norm > 1e-6 else resized
 
 
+def load_character_avatar_variants(
+    profiles: Optional[Dict[str, CharacterProfile]] = None,
+    variants_dir: Optional[Path] = None,
+) -> Dict[str, List[Path]]:
+    """Discover supplementary avatar PNGs grouped by character ``slug``.
+
+    Variant files use ``<id>_<slug>.png`` or ``<id>_<slug>__wiki_<name>.png``
+    naming.  They are extra templates for an existing character, never new
+    character identities.
+    """
+    table = profiles or _profiles()
+    directory = Path(variants_dir) if variants_dir is not None else DEFAULT_VARIANTS_DIR
+    if not directory.is_dir():
+        return {}
+    by_id = {int(profile.id): profile for profile in table.values()}
+    result: Dict[str, List[Path]] = {}
+    for path in sorted(directory.glob("*.png"), key=lambda p: p.name.lower()):
+        if not path.is_file():
+            continue
+        head = path.stem.split("__", 1)[0]
+        profile: Optional[CharacterProfile] = None
+        match = re.match(r"^(\d+)_(.+)$", head)
+        if match:
+            profile = table.get(match.group(2)) or by_id.get(int(match.group(1)))
+        if profile is None:
+            profile = table.get(head)
+        if profile is None:
+            continue
+        result.setdefault(profile.slug, []).append(path)
+    return result
+
+
 def load_character_avatars(
     profiles: Optional[Dict[str, CharacterProfile]] = None,
+    variants_dir: Optional[Path] = None,
 ) -> List[Tuple[str, str, np.ndarray, np.ndarray]]:
-    """Load character avatars as (slug, name, signature, 256px gray template)."""
+    """Load character avatars as (slug, name, signature, 256px gray template).
+
+    Primary ``data/characters`` portraits come first, followed by every
+    supplementary variant from ``data/characters_variants`` under the same
+    character slug.
+    """
     global _AVATAR_CACHE
     table = profiles or _profiles()
-    key = "|".join(f"{p.slug}:{p.avatar_file}" for p in table.values())
+    variant_paths = load_character_avatar_variants(table, variants_dir)
+    key_parts = [f"{p.slug}:{p.avatar_file}" for p in table.values()]
+    for slug, paths in sorted(variant_paths.items()):
+        for path in paths:
+            try:
+                stat = path.stat()
+                stamp = f"{stat.st_mtime_ns}:{stat.st_size}"
+            except OSError:
+                stamp = "0:0"
+            key_parts.append(f"v:{slug}:{path.name}:{stamp}")
+    key = "|".join(key_parts)
     if _AVATAR_CACHE is not None and _AVATAR_CACHE[0] == key:
         return _AVATAR_CACHE[1]
     rows: List[Tuple[str, str, np.ndarray, np.ndarray]] = []
@@ -376,6 +425,15 @@ def load_character_avatars(
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         template = cv2.resize(gray, (256, 256), interpolation=cv2.INTER_AREA)
         rows.append((profile.slug, profile.name, _avatar_signature(gray), template))
+    for slug, paths in sorted(variant_paths.items()):
+        profile = table[slug]
+        for path in paths:
+            image = _imread_unicode(path, cv2.IMREAD_COLOR)
+            if image is None or image.size == 0:
+                continue
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            template = cv2.resize(gray, (256, 256), interpolation=cv2.INTER_AREA)
+            rows.append((slug, profile.name, _avatar_signature(gray), template))
     _AVATAR_CACHE = (key, rows)
     return rows
 
@@ -468,6 +526,18 @@ def _bhattacharyya(left: np.ndarray, right: np.ndarray) -> float:
     return float(1.0 - cv2.compareHist(left, right, cv2.HISTCMP_BHATTACHARYYA))
 
 
+def _face_histogram_features(face: np.ndarray) -> Dict[str, np.ndarray]:
+    features: Dict[str, np.ndarray] = {}
+    for region_name, region in _AVATAR_REGIONS.items():
+        for mode in ("lab", "hsv"):
+            features[f"{region_name}_{mode}"] = _region_histogram(face, mode, region)
+    for region_name in ("full", "eyes"):
+        features[f"{region_name}_hue"] = _region_histogram(
+            face, "hue", _AVATAR_REGIONS[region_name]
+        )
+    return features
+
+
 def _extract_avatar_features(
     path: Path, is_portrait: bool
 ) -> Optional[Tuple[Dict[str, np.ndarray], np.ndarray]]:
@@ -479,14 +549,7 @@ def _extract_avatar_features(
     if image is None or image.size == 0:
         return None
     face = _avatar_face(image, is_portrait=is_portrait)
-    features: Dict[str, np.ndarray] = {}
-    for region_name, region in _AVATAR_REGIONS.items():
-        for mode in ("lab", "hsv"):
-            features[f"{region_name}_{mode}"] = _region_histogram(face, mode, region)
-    for region_name in ("full", "eyes"):
-        features[f"{region_name}_hue"] = _region_histogram(
-            face, "hue", _AVATAR_REGIONS[region_name]
-        )
+    features = _face_histogram_features(face)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     template = cv2.resize(gray, (256, 256), interpolation=cv2.INTER_AREA)
     result = (features, template)
@@ -499,42 +562,72 @@ def _score_against_reference(
     face: np.ndarray,
     reference: Dict[str, np.ndarray],
     template: np.ndarray,
+    *,
+    face_features: Optional[Dict[str, np.ndarray]] = None,
+    probes: Optional[List[np.ndarray]] = None,
 ) -> float:
-    similarities = [_multiscale_template_score(crop, template)]
-    for region_name, region in _AVATAR_REGIONS.items():
-        for mode in ("lab", "hsv"):
-            similarities.append(
-                _bhattacharyya(
-                    _region_histogram(face, mode, region),
-                    reference[f"{region_name}_{mode}"],
-                )
-            )
-    for region_name in ("full", "eyes"):
-        similarities.append(
-            _bhattacharyya(
-                _region_histogram(face, "hue", _AVATAR_REGIONS[region_name]),
-                reference[f"{region_name}_hue"],
-            )
-        )
+    if probes is None:
+        similarities = [_multiscale_template_score(crop, template)]
+    else:
+        similarities = [_template_score_from_probes(template, probes)]
+    if face_features is None:
+        face_features = _face_histogram_features(face)
+    for key, ref_hist in reference.items():
+        current = face_features.get(key)
+        if current is not None:
+            similarities.append(_bhattacharyya(current, ref_hist))
     return float(sum(similarities) / len(similarities))
 
 
 def _avatar_feature_score(
-    crop: np.ndarray, profile: CharacterProfile, template: np.ndarray
+    crop: np.ndarray,
+    profile: CharacterProfile,
+    template: np.ndarray,
+    variant_paths: Optional[Sequence[Path]] = None,
+    *,
+    _precomputed: Optional[Tuple[List[np.ndarray], Dict[str, np.ndarray]]] = None,
 ) -> float:
-    portrait_ref = _extract_avatar_features(profile.avatar_path, is_portrait=True)
-    if portrait_ref is None:
-        return 0.0
     face = _avatar_face(crop, is_portrait=False)
-    best = _score_against_reference(crop, face, portrait_ref[0], template)
+    if _precomputed is None:
+        probes = _template_probes(crop)
+        face_features = _face_histogram_features(face)
+    else:
+        probes, face_features = _precomputed
+
+    references: List[Tuple[Dict[str, np.ndarray], np.ndarray]] = []
+    portrait_ref = _extract_avatar_features(profile.avatar_path, is_portrait=True)
+    if portrait_ref is not None:
+        references.append((portrait_ref[0], template))
     ingame_path = DEFAULT_AVATAR_DIR / "ingame" / profile.avatar_file
     if ingame_path.exists():
         ingame_ref = _extract_avatar_features(ingame_path, is_portrait=False)
         if ingame_ref is not None:
-            best = max(
-                best,
-                _score_against_reference(crop, face, ingame_ref[0], ingame_ref[1]),
-            )
+            references.append((ingame_ref[0], ingame_ref[1]))
+
+    if variant_paths is None:
+        variant_paths = load_character_avatar_variants({profile.slug: profile}).get(
+            profile.slug, []
+        )
+    for variant_path in variant_paths:
+        variant_ref = _extract_avatar_features(Path(variant_path), is_portrait=False)
+        if variant_ref is not None:
+            references.append((variant_ref[0], variant_ref[1]))
+
+    if not references:
+        return 0.0
+    best = 0.0
+    for reference, reference_template in references:
+        best = max(
+            best,
+            _score_against_reference(
+                crop,
+                face,
+                reference,
+                reference_template,
+                face_features=face_features,
+                probes=probes,
+            ),
+        )
     return best
 
 
@@ -550,6 +643,26 @@ def _inner_face_crop(gray: np.ndarray, fraction: float = 0.72) -> np.ndarray:
     return gray[y0 : y0 + crop_h, x0 : x0 + crop_w]
 
 
+def _template_probes(gray_crop: np.ndarray) -> List[np.ndarray]:
+    inner = _inner_face_crop(gray_crop)
+    if inner.size == 0:
+        return []
+    return [
+        cv2.resize(inner, (size, size), interpolation=cv2.INTER_AREA)
+        for size in range(96, 177, 8)
+    ]
+
+
+def _template_score_from_probes(
+    template: np.ndarray, probes: Sequence[np.ndarray]
+) -> float:
+    best = 0.0
+    for probe in probes:
+        result = cv2.matchTemplate(template, probe, cv2.TM_CCOEFF_NORMED)
+        best = max(best, float(result.max()))
+    return best
+
+
 def _multiscale_template_score(crop: np.ndarray, template: np.ndarray) -> float:
     """Best NCC of the inner face at plausible scales against the portrait.
 
@@ -559,15 +672,10 @@ def _multiscale_template_score(crop: np.ndarray, template: np.ndarray) -> float:
     certain identity.
     """
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
-    inner = _inner_face_crop(gray)
-    if inner.size == 0:
+    probes = _template_probes(gray)
+    if not probes:
         return 0.0
-    best = 0.0
-    for size in range(96, 177, 8):
-        probe = cv2.resize(inner, (size, size), interpolation=cv2.INTER_AREA)
-        result = cv2.matchTemplate(template, probe, cv2.TM_CCOEFF_NORMED)
-        best = max(best, float(result.max()))
-    return best
+    return _template_score_from_probes(template, probes)
 
 
 def match_player_crops(
@@ -576,6 +684,7 @@ def match_player_crops(
     threshold: float = 0.50,
     margin: float = 0.02,
     allowed_slugs: Optional[Iterable[str]] = None,
+    variants_dir: Optional[Path] = None,
 ) -> List[PlayerSlot]:
     """Match 1P..4P crops independently.
 
@@ -590,11 +699,15 @@ def match_player_crops(
     This is deliberately fail-safe: a wrong role would poison opponent alerts.
     """
     table = profiles or _profiles()
-    avatars = load_character_avatars(table)
+    avatars = load_character_avatars(table, variants_dir)
     if allowed_slugs is not None:
         allowed = {slug for slug in allowed_slugs if slug}
         if allowed:
             avatars = [row for row in avatars if row[0] in allowed]
+    avatars_by_slug: Dict[str, List[np.ndarray]] = {}
+    for slug, _name, _ref, template in avatars:
+        avatars_by_slug.setdefault(slug, []).append(template)
+    variants_by_slug = load_character_avatar_variants(table, variants_dir)
     by_slug = {p.slug: p for p in table.values()}
     players: List[PlayerSlot] = []
     for index, crop in enumerate(crops[:4]):
@@ -603,9 +716,29 @@ def match_player_crops(
             players.append(PlayerSlot(seat=seat, is_self=(seat == 1)))
             continue
         scores: List[Tuple[float, str]] = []
-        for slug, _name, _ref, template in avatars:
+        if avatars_by_slug:
+            crop_face = _avatar_face(crop, is_portrait=False)
+            crop_gray = (
+                cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+            )
+            precomputed = (
+                _template_probes(crop_gray),
+                _face_histogram_features(crop_face),
+            )
+        else:
+            precomputed = None
+        for slug, templates in avatars_by_slug.items():
             profile = by_slug[slug]
-            feature_score = _avatar_feature_score(crop, profile, template)
+            # Multiple templates for one slug (primary portrait, in-game
+            # avatar, wiki variants) are supplementary evidence for the same
+            # identity: take their highest score, never emit duplicate roles.
+            feature_score = _avatar_feature_score(
+                crop,
+                profile,
+                templates[0],
+                variants_by_slug.get(slug, []),
+                _precomputed=precomputed,
+            )
             # The fused colour/structure score handles the in-game circular
             # crop (different zoom, background and corner badges).  The raw
             # signature is deliberately not mixed in: on an 80px crop it can

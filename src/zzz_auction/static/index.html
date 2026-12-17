@@ -947,7 +947,7 @@
       bar.title = warnings.join("\n");
     }
 
-    function renderAdvice(advice, state, cap) {
+    function renderAdvice(advice, state, cap, pred) {
       cap = cap || {};
       renderParseGate(state);
       const banner = document.getElementById("adviceBanner");
@@ -1004,11 +1004,26 @@
         out.push(`<div class="advice-line ${conf === "low" || !total ? "warn" : "good"}"><b>品质盘点 C/B/A/S/Z</b> ${vals.join("·")}${total ? ` = ${total} 件` : ""} · ${confText}</div>`);
         out.push(`<div class="advice-line"><b>结算</b> 实际总价值 ${fmt(db.box_value)} · 获拍者 ${escHtml(db.winner_name || "—")} 开销 ${fmt(db.winner_cost)} · 净 ${fmt(db.winner_profit)}</div>`);
       }
+      const sn = advice.snipe || {};
+      const snipePhase = String(state.phase || "").includes("抢拍阶段")
+        || String(advice.phase || "").includes("抢拍阶段");
+      const snipeTriggered = !!(sn.triggered || sn.decision === "triggered" || snipePhase);
+      if (snipeTriggered) {
+        const ev = pred && pred.expected_total != null ? pred.expected_total : sn.expected_total;
+        const bidCap = pred && pred.recommended_bid_fair != null
+          ? pred.recommended_bid_fair : sn.recommended_bid_fair;
+        const defense = [];
+        if (ev != null) defense.push(`E[V] ${fmt(ev)}`);
+        if (bidCap != null) defense.push(`建议上限 ${fmt(bidCap)}`);
+        const detail = defense.length ? ` · ${defense.join(" · ")}` : "";
+        out.push(`<div class="advice-line warn"><b>抢拍已触发</b> 抢拍已触发 · 即将进入最终拍卖${detail} · 做好防守准备</div>`);
+      }
       const cb = advice.clue_buy || {};
       if (cb.action === "buy") out.push(`<div class="advice-line good"><b>购买线索 #${cb.card_index}</b> ${escHtml(cb.reason || "")}</div>`);
       else if (cb.action === "skip") out.push(`<div class="advice-line bad"><b>放弃购买</b> ${escHtml(cb.reason || "")}</div>`);
       const ca = advice.clue_auction || {};
-      if (ca.action === "bid") out.push(`<div class="advice-line good"><b>线索拍卖 #${ca.card_index}</b> 现价 ${fmtW(ca.current_bid)} · WTP ${fmtW(ca.max_wtp)}</div>`);
+      const caBid = ca.next_bid != null ? ca.next_bid : ca.current_bid;
+      if (ca.action === "bid") out.push(`<div class="advice-line good"><b>线索拍卖 #${ca.card_index}</b> 需出 ${fmtW(caBid)} · WTP ${fmtW(ca.max_wtp)}</div>`);
       else if (ca.action === "locked" || ca.action === "pass") out.push(`<div class="advice-line bad"><b>${ca.action === "locked" ? "领先锁仓" : "放弃竞拍"}</b> ${escHtml(ca.reason || "")}</div>`);
       const fb = advice.final_bid || {};
       if (fb.action && fb.action !== "wait") {
@@ -1019,10 +1034,11 @@
         const press = presses ? ` · 按 ${presses}` : "";
         out.push(`<div class="advice-line ${fb.action === "abandon" ? "bad" : "good"}"><b>最终拍卖 · ${escHtml(fb.action)}</b> ${escHtml(fb.instruction || "")}${target}${press} · 余 ${fb.remaining_bids ?? "-"}/${fb.max_bids ?? 5}</div>`);
       }
-      if (advice.snipe && advice.snipe.decision) {
-        const sn = advice.snipe;
+      if (advice.snipe && advice.snipe.decision && !snipeTriggered) {
         const tone = sn.tone || (sn.should_snipe ? "good" : "warn");
-        out.push(`<div class="advice-line ${tone}"><b>${escHtml(sn.label || "抢拍评估")}</b> ${escHtml(sn.reason_short || sn.reason || "")} · 成本 ${fmtW(sn.cost)} · 成功率 ${Math.round((sn.success_probability || 0) * 100)}%</div>`);
+        const early = sn.early_bid_cost != null
+          ? ` · 提前竞拍成本 ${fmtW(sn.early_bid_cost)}` : "";
+        out.push(`<div class="advice-line ${tone}"><b>${escHtml(sn.label || "抢拍评估")}</b> ${escHtml(sn.reason_short || sn.reason || "")} · 成本 ${fmtW(sn.cost)} · 成功率 ${Math.round((sn.success_probability || 0) * 100)}%${early}</div>`);
       }
       for (const a of alerts) out.push(`<div class="advice-line warn">⚠ ${escHtml(a)}</div>`);
       if (out.length === 0) {
@@ -1299,7 +1315,7 @@
         document.getElementById("phaseBadge").textContent = phaseText;
 
         renderPlayers(st, advice);
-        renderAdvice(advice, st, cap);
+        renderAdvice(advice, st, cap, pred);
         renderBoard(st.board_items || [], pred ? pred.item_estimates : []);
         renderClues(st.clues || {});
 

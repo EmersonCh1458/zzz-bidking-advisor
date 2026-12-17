@@ -28,6 +28,8 @@ from zzz_auction.hero_skills import free_clue_budget, skill_for, SLUG_ALIASES
 from zzz_auction.characters import (
     derive_constraints,
     get_character,
+    load_character_avatar_variants,
+    load_character_avatars,
     load_characters,
     match_player_crops,
     self_character,
@@ -42,7 +44,9 @@ from zzz_auction.models import (
     DebriefGroundTruth,
     FinalBidState,
     ItemEstimate,
+    MatchEvent,
     MatchState,
+    PlayerBehaviorSummary,
     PlayerSlot,
     PredictionResult,
     StatRow,
@@ -1728,6 +1732,230 @@ class CharacterSlugAliasTest(unittest.TestCase):
             self.assertEqual(skill_for(legacy), skill_for(canonical), legacy)
         self.assertEqual(free_clue_budget("pelloy", used=2), 1)
         self.assertEqual(skill_for("  SEVE  ").slug, "severian")
+
+
+class SnipePhaseRegressionTests(unittest.TestCase):
+    def _players(self):
+        return [
+            PlayerSlot(seat=1, character_slug="wanzhou", is_self=True),
+            PlayerSlot(seat=2, character_slug="lemier"),
+        ]
+
+    def test_snipe_phase_is_already_triggered_and_never_suggests_waiting(self):
+        state = MatchState(
+            in_auction=True,
+            round_num=4,
+            phase="抢拍阶段",
+            venue="fuhao",
+            players=self._players(),
+        )
+        advice = build_advice(
+            state,
+            make_prediction(total=3_000_000, p50=3_000_000),
+            load_venue_economics("fuhao"),
+        )
+        snipe = advice["snipe"]
+        self.assertTrue(snipe["triggered"])
+        self.assertEqual(snipe["decision"], "triggered")
+        self.assertFalse(snipe["should_snipe"])
+        self.assertEqual(snipe["label"], "抢拍已触发")
+        self.assertEqual(snipe["reason"], "抢拍已触发 · 即将进入最终拍卖")
+        self.assertNotIn("先观察", snipe["reason"])
+        self.assertNotIn("先观察", snipe["reason_short"])
+        self.assertEqual(snipe["expected_total"], 3_000_000)
+        self.assertEqual(snipe["recommended_bid_fair"], 750_000)
+        self.assertIn("抢拍已触发 · 即将进入最终拍卖", advice["phase_banner"])
+        self.assertNotIn("抢拍窗口", advice["phase_banner"])
+
+        from zzz_auction.hud_renderer import _build_action
+
+        tone, tag, text, tail = _build_action(
+            {"in_auction": True, "round_num": 4, "phase": "抢拍阶段"},
+            advice,
+            {"running": True},
+            {"expected_total": 3_000_000, "recommended_bid_fair": 2_600_000},
+        )
+        self.assertEqual((tone, tag), ("warn", "抢拍已触发"))
+        self.assertEqual(text, "抢拍已触发 · 即将进入最终拍卖")
+        self.assertIn("E[V]", tail)
+        self.assertIn("建议上限", tail)
+        self.assertNotIn("先观察", f"{text}{tail}")
+
+    def test_any_seat_snipe_event_or_behavior_marks_triggered(self):
+        event_state = MatchState(
+            in_auction=True,
+            round_num=2,
+            phase="公共线索",
+            venue="fuhao",
+            players=self._players(),
+            events=[
+                MatchEvent(
+                    round_num=2,
+                    phase="公共线索",
+                    seat=3,
+                    event_type="snipe_rush",
+                    is_self=False,
+                )
+            ],
+        )
+        behavior_state = MatchState(
+            in_auction=True,
+            round_num=2,
+            phase="公共线索",
+            venue="fuhao",
+            players=self._players(),
+            behavior=[PlayerBehaviorSummary(seat=2, slug="lemier", sniped_rounds=[2])],
+        )
+        prediction = make_prediction(total=3_000_000, p50=3_000_000)
+        econ = load_venue_economics("fuhao")
+        for state in (event_state, behavior_state):
+            snipe = build_advice(state, prediction, econ)["snipe"]
+            self.assertTrue(snipe["triggered"])
+            self.assertFalse(snipe["should_snipe"])
+            self.assertEqual(snipe["decision"], "triggered")
+            self.assertEqual(snipe["reason"], "抢拍已触发 · 即将进入最终拍卖")
+
+    def test_r2_normal_phase_keeps_snipe_evaluation_and_early_cost(self):
+        state = MatchState(
+            in_auction=True,
+            round_num=2,
+            phase="公共线索",
+            venue="fuhao",
+            players=self._players(),
+            early_bid_cost=250_000,
+        )
+        advice = build_advice(
+            state,
+            make_prediction(total=3_000_000, p50=3_000_000),
+            load_venue_economics("fuhao"),
+        )
+        snipe = advice["snipe"]
+        self.assertFalse(snipe["triggered"])
+        self.assertIn(snipe["decision"], {"rush", "wait", "avoid"})
+        self.assertEqual(snipe["early_bid_cost"], 250_000)
+        self.assertEqual(snipe["cost"], 250_000)
+        self.assertIn("250,000", snipe["reason"])
+
+
+class CharacterAvatarVariantTests(unittest.TestCase):
+    def test_variants_load_as_supplementary_templates_for_existing_slugs(self):
+        profiles = load_characters()
+        variants = load_character_avatar_variants()
+        self.assertEqual(sum(len(paths) for paths in variants.values()), 25)
+        self.assertEqual(set(variants), set(profiles))
+        self.assertEqual(len(variants["lemier"]), 4)
+
+        rows = load_character_avatars()
+        self.assertEqual(len(rows), len(profiles) + 25)
+        self.assertEqual({row[0] for row in rows}, set(profiles))
+        self.assertGreaterEqual(sum(1 for row in rows if row[0] == "lemier"), 1 + 4)
+
+    def test_variant_crops_match_owner_and_aggregate_by_slug(self):
+        for slug, paths in load_character_avatar_variants().items():
+            images = [_imread_unicode(path, cv2.IMREAD_COLOR) for path in paths]
+            players = match_player_crops(images, threshold=0.50, margin=0.02)
+            self.assertEqual(
+                [player.character_slug for player in players],
+                [slug] * len(paths),
+                f"{slug}: {[p.name for p in paths]}",
+            )
+            for player in players:
+                self.assertGreaterEqual(player.avatar_score, 0.85)
+                candidate_slugs = [c.slug for c in player.top_candidates]
+                self.assertEqual(len(candidate_slugs), len(set(candidate_slugs)))
+                self.assertLessEqual(len(candidate_slugs), 4)
+
+        # The vision facade delegates to the same slug-aggregated matcher.
+        sample = _imread_unicode(
+            next(iter(load_character_avatar_variants()["fioni"])),
+            cv2.IMREAD_COLOR,
+        )
+        (player,) = vision_match_player_crops([sample], threshold=0.50)
+        self.assertEqual(player.character_slug, "fioni")
+
+    def test_release_script_copies_and_verifies_variant_directory(self):
+        script = (
+            Path(__file__).resolve().parents[1] / "packaging" / "build_release.ps1"
+        ).read_text(encoding="utf-8")
+        self.assertIn("characters_variants", script)
+        self.assertIn('Join-Path $RepoRoot "data"', script)
+
+
+class ClueAuctionNextBidTests(unittest.TestCase):
+    def _state(self) -> MatchState:
+        return MatchState(
+            round_num=2,
+            phase="线索拍卖",
+            players=[PlayerSlot(seat=1, character_slug="kafka", is_self=True)],
+        )
+
+    def test_passes_when_next_bid_exceeds_max_wtp_even_if_current_bid_does_not(self):
+        prediction = make_prediction(
+            total=200_000, p25=150_000, p50=200_000
+        ).model_copy(update={"recommended_bid_fair": 650_000})
+        offer = ClueOffer(
+            card_index=1,
+            offer_type="auction",
+            quality=4,
+            category_id=3,
+            price=10_000,
+            current_bid=15_600,
+            next_bid=18_200,
+            text="显示数量",
+        )
+        advice = advise_clue_auction(self._state(), prediction, offer)
+        self.assertGreater(advice["max_wtp"], 15_600)
+        self.assertLess(advice["max_wtp"], 18_200)
+        self.assertEqual(advice["action"], "pass")
+        self.assertEqual(advice["current_bid"], 15_600)
+        self.assertEqual(advice["next_bid"], 18_200)
+        self.assertIn("下一手需出 18,200（当前最高 15,600），Max WTP", advice["reason"])
+
+        # Legacy offers that only carry current_bid/price still evaluate on it.
+        legacy = offer.model_copy(update={"next_bid": 0, "price": 15_600})
+        legacy_advice = advise_clue_auction(self._state(), prediction, legacy)
+        self.assertEqual(legacy_advice["action"], "bid")
+        self.assertEqual(legacy_advice["current_bid"], 15_600)
+        self.assertEqual(legacy_advice["next_bid"], 15_600)
+        self.assertIn("当前最高价 15,600", legacy_advice["reason"])
+        self.assertNotIn("下一手需出", legacy_advice["reason"])
+
+    def test_build_advice_ranks_auction_cards_by_next_bid_margin(self):
+        prediction = make_prediction(
+            total=200_000, p25=150_000, p50=200_000
+        ).model_copy(update={"recommended_bid_fair": 50_000})
+        state = self._state()
+        state.round_offers = [
+            ClueOffer(
+                card_index=1,
+                offer_type="auction",
+                quality=4,
+                category_id=3,
+                price=10_000,
+                current_bid=10_000,
+                next_bid=18_000,
+                text="显示数量",
+            ),
+            ClueOffer(
+                card_index=2,
+                offer_type="auction",
+                quality=4,
+                category_id=3,
+                price=10_000,
+                current_bid=16_000,
+                next_bid=17_000,
+                text="显示数量",
+            ),
+        ]
+        auction = build_advice(state, prediction)["clue_auction"]
+        self.assertEqual(auction["card_index"], 2)
+        self.assertEqual(auction["next_bid"], 17_000)
+        candidates = auction["candidates"]
+        self.assertEqual([row["action"] for row in candidates], ["bid", "bid"])
+        margins = {
+            row["card_index"]: row["max_wtp"] - row["next_bid"] for row in candidates
+        }
+        self.assertGreater(margins[2], margins[1])
 
 
 if __name__ == "__main__":

@@ -217,6 +217,41 @@ def summarize(rows: List[dict]) -> None:
     else:
         print("暂无角色置信度记录。")
 
+    print("\n=== PPG Shadow 实机统计 ===")
+    ppg_actions: Counter = Counter()
+    ppg_guard = 0
+    ppg_s2_warn: Counter = Counter()
+    ppg_compared = 0
+    ppg_agreed = 0
+    for row in rows:
+        fa = row.get("final_advice")
+        fb = fa.get("final_bid") if isinstance(fa, dict) else None
+        if not isinstance(fb, dict):
+            continue
+        ppg = fb.get("ppg_shadow")
+        if not isinstance(ppg, dict) or not ppg.get("action"):
+            continue
+        ppg_act = str(ppg.get("action"))
+        ppg_actions[ppg_act] += 1
+        if ppg.get("guard_triggered"):
+            ppg_guard += 1
+        s2_w = str(ppg.get("s2_warning") or "").strip()
+        if s2_w:
+            ppg_s2_warn[s2_w] += 1
+        last_auc = row.get("last_auction_bid") or fb.get("last_auction_bid")
+        if isinstance(last_auc, dict) and last_auc.get("action"):
+            ppg_compared += 1
+            if str(last_auc.get("action")) == ppg_act:
+                ppg_agreed += 1
+    if ppg_actions:
+        act_summary = ", ".join(f"{k}={v}" for k, v in sorted(ppg_actions.items()))
+        print(f"有效局数: {sum(ppg_actions.values())} ({act_summary})")
+        print(f"低保底护栏触发: {ppg_guard} | S2 预警: {dict(ppg_s2_warn) if ppg_s2_warn else '无'}")
+        if ppg_compared:
+            print(f"与终局主建议动作一致: {ppg_agreed} / {ppg_compared} ({ppg_agreed / ppg_compared * 100:.1f}%)")
+    else:
+        print("暂无 PPG Shadow 落盘记录。")
+
     print("\n=== 异常局提示 ===")
     anomaly_count = 0
     for row in rows:
