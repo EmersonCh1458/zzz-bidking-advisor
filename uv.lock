@@ -907,7 +907,7 @@ wheels = [
 
 [[package]]
 name = "zzz-bidking-advisor"
-version = "0.5.2"
+version = "0.5.3b1"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
