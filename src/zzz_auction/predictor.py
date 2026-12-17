@@ -924,6 +924,7 @@ class AuctionPredictor:
         size_zero = {sz: 0 for sz in clues.by_cell_size}
 
         ref_max_applied = False
+        ref_max_revealed_only_skipped = False
         for sample in range(n_sim):
             target_box = int(target_boxes[sample])
             sim_box[sample] = target_box
@@ -1205,17 +1206,30 @@ class AuctionPredictor:
             if clues.ref_max is not None and clues.ref_max >= max(
                 clues.ref_min or 0, known_min_sum
             ):
-                sigma = max(150_000.0, 0.08 * float(clues.ref_max))
-                excess = sim_total[sample] - float(clues.ref_max)
-                if excess > 0:
-                    log_weight -= 0.5 * (excess / sigma) ** 2
-                    ref_max_applied = True
+                # The in-game reference range only sums revealed board items.
+                # When substantial board cells remain unrevealed and ref_max
+                # sits near known_max_sum, treating it as a whole-box cap
+                # crushes the unknown-cell contribution and collapses ESS.
+                if (
+                    known_max_sum > 0
+                    and sim_unknown_cells[sample] > 10
+                    and clues.ref_max <= known_max_sum * 1.25
+                ):
+                    ref_max_revealed_only_skipped = True
+                else:
+                    sigma = max(150_000.0, 0.08 * float(clues.ref_max))
+                    excess = sim_total[sample] - float(clues.ref_max)
+                    if excess > 0:
+                        log_weight -= 0.5 * (excess / sigma) ** 2
+                        ref_max_applied = True
             sim_known[sample] = known_value
             sim_unknown[sample] = max(0.0, sim_total[sample] - known_value)
             sim_weight[sample] = math.exp(max(LOG_WEIGHT_FLOOR, log_weight))
 
         if ref_max_applied:
             notes.append("已启用游戏参考上限软约束，抑制高于参考上限的估值尾部")
+        elif ref_max_revealed_only_skipped:
+            notes.append("游戏参考上限仅覆盖已揭示藏品（仍有大量未揭示格），未作为整盒总价上限")
 
         if not valid_layout.any():
             if use_combinations and groups:

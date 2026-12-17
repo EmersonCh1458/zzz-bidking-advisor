@@ -108,6 +108,11 @@ def _box_value(row: dict) -> Optional[float]:
     return None
 
 
+def _is_complete_truth(row: dict) -> bool:
+    truth = row.get("ground_truth")
+    return isinstance(truth, dict) and bool(truth.get("is_complete"))
+
+
 def _anomalies(row: dict, diff: Optional[float]) -> List[str]:
     issues: List[str] = []
     truth = row.get("ground_truth")
@@ -148,16 +153,18 @@ def summarize(rows: List[dict]) -> None:
     print(f"唯一对局: {unique_matches}")
     print(f"run_id: {', '.join(run_ids) if run_ids else '（未设置）'}")
 
-    errors = [e for e in (_error_value(row) for row in rows) if e is not None]
+    complete_rows = [row for row in rows if _is_complete_truth(row)]
+    incomplete_count = len(rows) - len(complete_rows)
+    errors = [e for e in (_error_value(row) for row in complete_rows) if e is not None]
     abs_errors = [abs(e) for e in errors]
     print("\n=== 估值误差 ===")
     if errors:
-        print(f"样本数: {len(errors)}")
+        print(f"有效样本数: {len(errors)}（已排除未完成真值 {incomplete_count} 局）")
         print(f"MAE: {_fmt(statistics.fmean(abs_errors))}")
         print(f"中位绝对误差: {_fmt(statistics.median(abs_errors))}")
         print(f"平均有符号误差: {_fmt(statistics.fmean(errors))}")
         pct = []
-        for row in rows:
+        for row in complete_rows:
             diff = _error_value(row)
             box = _box_value(row)
             if diff is not None and box and box > 0:
@@ -165,7 +172,7 @@ def summarize(rows: List[dict]) -> None:
         if pct:
             print(f"平均绝对百分比误差: {statistics.fmean(pct):.2f}%")
     else:
-        print("暂无可计算的 expected_total / box_value。")
+        print(f"暂无已完成真值的可计算样本（未完成真值 {incomplete_count} 局）。")
 
     print("\n=== 各场馆真实品质分布 ===")
     quality_names = {1: "C", 2: "B", 3: "A", 4: "S", 5: "Z"}
@@ -177,7 +184,7 @@ def summarize(rows: List[dict]) -> None:
             continue
         venue = str(row.get("venue", "unknown"))
         by_venue[venue].update(_quality_counts(truth.get("quality_counts")))
-        box = _box_value(row)
+        box = _box_value(row) if _is_complete_truth(row) else None
         if box:
             venue_boxes[venue].append(box)
     if by_venue:

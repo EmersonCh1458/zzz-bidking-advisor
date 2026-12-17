@@ -594,7 +594,7 @@ class DebriefStabilizer:
             gt.winner_profit == gt.box_value - gt.winner_cost
             and gt.box_value > 0
             and gt.winner_cost > 0
-            and (len(gt.player_pnls) >= 3 or self._stable_count >= 3)
+            and (len(gt.player_pnls) >= 2 or self._stable_count >= 3)
         )
         gt.is_complete = complete
         if complete:

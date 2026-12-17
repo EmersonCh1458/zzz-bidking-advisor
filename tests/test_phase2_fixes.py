@@ -44,10 +44,13 @@ class PredictorRegressionTests(unittest.TestCase):
             venue="xingui",
             clues=AggregateClues(by_category={1: StatRow(total_value=550_700)}),
         )
+        baseline = AuctionPredictor(catalog, seed=7).predict(
+            MatchState(venue="xingui"), n_sim=500
+        )
         result = predictor.predict(state, n_sim=500)
-        self.assertGreater(result.expected_total, 700_000)
-        self.assertLess(result.expected_total, 2_000_000)
-        self.assertLess(result.unknown_expected, 2_000_000)
+        self.assertGreater(result.expected_total, 1_500_000)
+        self.assertLess(result.expected_total, baseline.expected_total * 1.15)
+        self.assertLess(result.unknown_expected, 3_500_000)
 
 
 class _FakeParser:

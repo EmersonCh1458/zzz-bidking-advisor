@@ -28,13 +28,14 @@ VENUE_PROFILES: Dict[str, dict] = {
     "xingui": {
         "id": "xingui",
         "name": "新贵场",
-        "value_decay_alpha": 0.65,
+        "value_decay_alpha": 0.42,
+        # Calibrated on 14 complete live/replay xingui matches (mean 3.05M, median 2.55M).
         "tier_probs": {
-            1: 0.44,   # C (绿)
-            2: 0.36,   # B (蓝)
-            3: 0.16,   # A (紫)
-            4: 0.035,  # S (金)
-            5: 0.005,  # Z (红)
+            1: 0.30,   # C (绿)
+            2: 0.33,   # B (蓝)
+            3: 0.23,   # A (紫)
+            4: 0.125,  # S (金)
+            5: 0.015,  # Z (红)
         },
     },
     "dazhong": {
