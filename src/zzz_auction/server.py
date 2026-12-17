@@ -89,6 +89,7 @@ class AppEngine:
         self._state_version: int = 0
         self._meta_cache: dict = self._build_static_meta()
         self._init_tracking_state()
+        self._base_interval_sec: Optional[float] = None
         self.worker = ScreenCaptureWorker(
             on_frame=self._on_frame, monitor_index=1, interval_sec=1.0
         )
@@ -237,13 +238,16 @@ class AppEngine:
             action = advice.get("phase_banner", state.phase or "wait")
             instruction = ""
             target_bid = None
-        return {
+        summary = {
             "action": action,
             "instruction": instruction,
             "target_bid": target_bid,
             "sunk_cost": state.sunk_cost,
             "remaining_bids": final_bid.get("remaining_bids"),
         }
+        if final_bid.get("ppg_shadow") is not None:
+            summary["ppg_shadow"] = final_bid["ppg_shadow"]
+        return summary
 
     def _track_trajectory(
         self,
@@ -440,6 +444,25 @@ class AppEngine:
             except Exception as exc:  # never lose the row to a HUD-side error
                 LOG_BUFFER.append("SETTLE", f"重建结算建议失败，沿用最终建议: {exc}")
                 record_advice = self._final_advice or advice
+            # Preserve PPG shadow telemetry captured during final auction:
+            # rebuilding advice on the debrief state replaces final_bid with
+            # a debrief wait banner and would otherwise wipe ppg_shadow.
+            if isinstance(record_advice, dict):
+                prior_fb = (
+                    (self._final_advice or {}).get("final_bid")
+                    if isinstance(self._final_advice, dict)
+                    else None
+                )
+                prior_shadow = (
+                    prior_fb.get("ppg_shadow") if isinstance(prior_fb, dict) else None
+                )
+                if prior_shadow is not None:
+                    rec_fb = record_advice.get("final_bid")
+                    if isinstance(rec_fb, dict) and rec_fb.get("ppg_shadow") is None:
+                        rec_fb = dict(rec_fb)
+                        rec_fb["ppg_shadow"] = prior_shadow
+                        record_advice = dict(record_advice)
+                        record_advice["final_bid"] = rec_fb
         else:
             record_advice = self._final_advice or advice
         row = build_settlement_record(
@@ -794,6 +817,18 @@ class AppEngine:
                 if cur_key != prev_key and self._match_warning_is_new(str(warn)):
                     LOG_BUFFER.append("WARN", str(warn), level="WARNING")
             self._publish_snapshot(state, pred, advice, fast_final)
+            # Speed up polling while on the debrief screen until settled so
+            # DebriefStabilizer can latch before the player clicks away.
+            debrief_pending = state.screen_type == "debrief" and not (
+                state.debrief is not None and state.debrief.is_complete
+            )
+            if debrief_pending:
+                if self._base_interval_sec is None:
+                    self._base_interval_sec = float(self.worker.interval_sec)
+                self.worker.interval_sec = min(self._base_interval_sec, 0.35)
+            elif self._base_interval_sec is not None:
+                self.worker.interval_sec = self._base_interval_sec
+                self._base_interval_sec = None
             self._last_capture_ms = float(self.worker.last_capture_ms)
             self._last_frame_age_ms = float(self.worker.last_frame_age_ms)
             self._last_total_ms = round(
@@ -845,6 +880,9 @@ class AppEngine:
             self._last_fast_final = False
             self._parse_low_streak = 0
             self._parse_low_logged = False
+            if self._base_interval_sec is not None:
+                self.worker.interval_sec = self._base_interval_sec
+                self._base_interval_sec = None
             self._publish_snapshot(self.tracker.state, None)
 
 
