@@ -22,7 +22,10 @@ datas = [
     (str(STATIC), "zzz_auction/static"),
     (str(MODELS / "jev_student_int8.onnx"), "data/models"),
     (str(MODELS / "zzz_yolo11n_v2_1.onnx"), "data/models"),
-    (str(MODELS / "zzz_ppg_policy_v4_best.onnx"), "data/models"),
+    (str(MODELS / "zzz_ppg_policy_v5_best.onnx"), "data/models"),
+    (str(MODELS / "zzz_ppg_buy_v5_best.onnx"), "data/models"),
+    (str(MODELS / "zzz_ppg_auc_v5_best.onnx"), "data/models"),
+    (str(MODELS / "zzz_ppg_snipe_v5_best.onnx"), "data/models"),
 ]
 binaries = []
 hiddenimports = [

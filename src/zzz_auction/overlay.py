@@ -439,19 +439,23 @@ class HudController:
         if rect is None:
             return False
         self._pos = (int(rect[0]), int(rect[1]))
-        self.cfg["pos"] = [self._pos[0], self._pos[1]]
         try:
-            save_config(self.cfg)
+            fresh = load_config()
+            fresh["pos"] = [self._pos[0], self._pos[1]]
+            self.cfg = save_config(fresh)
         except Exception as exc:
+            self.cfg["pos"] = [self._pos[0], self._pos[1]]
             _log_overlay_failure("save_position", exc)
         return True
 
     def reset_position(self) -> bool:
         self._pos = None
-        self.cfg["pos"] = None
         try:
-            save_config(self.cfg)
+            fresh = load_config()
+            fresh["pos"] = None
+            self.cfg = save_config(fresh)
         except Exception as exc:
+            self.cfg["pos"] = None
             _log_overlay_failure("reset_position", exc)
         self._place()
         return True

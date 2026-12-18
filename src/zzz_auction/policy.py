@@ -1160,12 +1160,17 @@ def plan_final_bid(
     if final.must_raise:
         notes.append("确认键提示「请提高出价」")
     rank_note = f"（当前第 {my_rank} 名）" if my_rank else ""
-    # Our own bid being the highest on the table means we are leading even when
-    # the seat badge was unreadable and ``is_leading`` came back False.
-    # A "请提高出价" confirm button is the game's own statement that the pending
-    # bid is not enough, so it overrides both the badge and the bid comparison.
-    leading = not final.must_raise and (
-        bool(final.is_leading) or (leader_bid > 0 and current >= leader_bid)
+    has_rankings = bool(final.rankings or final.rank_bid_values)
+    opp_verified_first = bool(
+        final.rankings
+        and final.rankings[0].player_verified
+        and not final.rankings[0].is_self
+    )
+    leading = (
+        not final.must_raise
+        and not opp_verified_first
+        and (not has_rankings or leader_bid > 0)
+        and (bool(final.is_leading) or (leader_bid > 0 and current >= leader_bid))
     )
     # 铁律：领先者绝不能再对自己加价；只有落后时才把"追到领先"作为目标下限。
     min_to_lead = 0

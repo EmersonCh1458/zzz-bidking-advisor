@@ -1,4 +1,4 @@
-"""Offline summary for playtest/runs/settlements.jsonl.
+"""Offline summary for playtest/settlements.jsonl.
 
 The script only reads local JSONL; it never captures the game or trains
 anything.  Run it with the project's existing virtualenv:
@@ -113,6 +113,78 @@ def _is_complete_truth(row: dict) -> bool:
     return isinstance(truth, dict) and bool(truth.get("is_complete"))
 
 
+def _expected_total(row: dict) -> Optional[float]:
+    prediction = row.get("final_prediction")
+    if isinstance(prediction, dict):
+        value = _number(prediction.get("expected_total"))
+        if value is not None:
+            return value
+    return None
+
+
+def _is_bid_action(action: Any) -> bool:
+    return str(action or "").strip().lower() in (
+        "raise",
+        "hold",
+        "bid",
+        "rebid",
+        "stay",
+        "lead",
+    )
+
+
+def _counterfactual_ppg_stats(
+    rows: List[dict],
+) -> tuple[int, int, List[dict], List[dict]]:
+    """Complete-truth counterfactual PnL comparison (PPG vs last auction)."""
+    compared = 0
+    disagreed = 0
+    avoided_losses: List[dict] = []
+    caught_gains: List[dict] = []
+    for row in rows:
+        if not _is_complete_truth(row):
+            continue
+        fa = row.get("final_advice")
+        fb = fa.get("final_bid") if isinstance(fa, dict) else None
+        if not isinstance(fb, dict):
+            continue
+        ppg = fb.get("ppg_shadow")
+        last_auc = row.get("last_auction_bid") or fb.get("last_auction_bid")
+        if not isinstance(ppg, dict) or not isinstance(last_auc, dict):
+            continue
+        ppg_act = str(ppg.get("action") or "").strip()
+        base_act = str(last_auc.get("action") or "").strip()
+        if not ppg_act or not base_act:
+            continue
+        compared += 1
+        if ppg_act.lower() == base_act.lower():
+            continue
+        disagreed += 1
+        box = _box_value(row)
+        truth = row.get("ground_truth")
+        winner_cost = (
+            _number(truth.get("winner_cost")) if isinstance(truth, dict) else None
+        )
+        if box is None or winner_cost is None:
+            continue
+        detail = {
+            "match_id": row.get("match_id", "?"),
+            "E[V]": _expected_total(row),
+            "est_value": _number(ppg.get("est_value")),
+            "box_value": box,
+            "winner_cost": winner_cost,
+            "ppg_action": ppg_act,
+            "baseline_action": base_act,
+        }
+        ppg_bids = _is_bid_action(ppg_act)
+        base_bids = _is_bid_action(base_act)
+        if (not ppg_bids) and base_bids and winner_cost > box:
+            avoided_losses.append(detail)
+        elif ppg_bids and (not base_bids) and box > winner_cost:
+            caught_gains.append(detail)
+    return compared, disagreed, avoided_losses, caught_gains
+
+
 def _anomalies(row: dict, diff: Optional[float]) -> List[str]:
     issues: List[str] = []
     truth = row.get("ground_truth")
@@ -141,7 +213,7 @@ def summarize(rows: List[dict]) -> None:
     if not rows:
         print("暂无实机测试数据。")
         print(
-            "先运行 playtest/启动测试收集.bat，结算后会写入 playtest/runs/settlements.jsonl。"
+            "先运行 playtest/启动测试收集.bat，结算后会写入 playtest/settlements.jsonl。"
         )
         return
 
@@ -246,11 +318,31 @@ def summarize(rows: List[dict]) -> None:
     if ppg_actions:
         act_summary = ", ".join(f"{k}={v}" for k, v in sorted(ppg_actions.items()))
         print(f"有效局数: {sum(ppg_actions.values())} ({act_summary})")
-        print(f"低保底护栏触发: {ppg_guard} | S2 预警: {dict(ppg_s2_warn) if ppg_s2_warn else '无'}")
+        print(
+            f"低保底护栏触发: {ppg_guard} | S2 预警: {dict(ppg_s2_warn) if ppg_s2_warn else '无'}"
+        )
         if ppg_compared:
-            print(f"与终局主建议动作一致: {ppg_agreed} / {ppg_compared} ({ppg_agreed / ppg_compared * 100:.1f}%)")
+            print(
+                f"与终局主建议动作一致: {ppg_agreed} / {ppg_compared} ({ppg_agreed / ppg_compared * 100:.1f}%)"
+            )
     else:
         print("暂无 PPG Shadow 落盘记录。")
+
+    cf_compared, cf_disagreed, avoided, caught = _counterfactual_ppg_stats(rows)
+    print(
+        f"完整真值反事实对比: {cf_compared} 局 | 动作分歧 {cf_disagreed} 局 | "
+        f"避坑 {len(avoided)} 局 | 抓漏 {len(caught)} 局"
+    )
+    for tag, details in (("避坑", avoided), ("抓漏", caught)):
+        for item in details:
+            print(
+                f"  [{tag}] match_id={item['match_id']} "
+                f"E[V]={_fmt(item['E[V]'])} "
+                f"est_value={_fmt(item['est_value'])} "
+                f"box_value={_fmt(item['box_value'])} "
+                f"winner_cost={_fmt(item['winner_cost'])} "
+                f"| ppg={item['ppg_action']} vs last={item['baseline_action']}"
+            )
 
     print("\n=== 异常局提示 ===")
     anomaly_count = 0

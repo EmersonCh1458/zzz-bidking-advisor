@@ -479,6 +479,14 @@ def parse_debrief_texts(
     winner_cost = _repair_missing_thousands(winner_cost, box_value)
     box_value = _repair_missing_thousands(box_value, winner_cost)
     winner_profit = parse_signed_value(winner_profit_text)
+    if (
+        winner_profit is not None
+        and winner_cost > 0
+        and (int(winner_cost) + int(winner_profit)) > 0
+    ):
+        implied_box = int(winner_cost) + int(winner_profit)
+        if box_value <= 0 or box_value < implied_box * 0.25:
+            box_value = implied_box
     if winner_profit is None:
         winner_profit = 0
     if box_value > 0 and winner_cost > 0:
@@ -572,13 +580,22 @@ class DebriefStabilizer:
             update={"quality_counts": counts, "quality_counts_confidence": confidence}
         )
         if self._latched is not None:
-            self._latched = self._latched.model_copy(
-                update={
-                    "quality_counts": counts,
-                    "quality_counts_confidence": confidence,
-                }
+            can_upgrade = (
+                gt.box_value > 0
+                and gt.winner_cost > 0
+                and gt.winner_profit == gt.box_value - gt.winner_cost
+                and (len(gt.player_pnls), gt.box_value)
+                > (len(self._latched.player_pnls), self._latched.box_value)
             )
-            return self._latched
+            if not can_upgrade:
+                self._latched = self._latched.model_copy(
+                    update={
+                        "quality_counts": counts,
+                        "quality_counts_confidence": confidence,
+                    }
+                )
+                return self._latched
+            self._latched = None
         if (
             gt.box_value > 0
             and gt.winner_cost > 0
@@ -606,7 +623,7 @@ class DebriefStabilizer:
 
 def apply_clue_text(full_text: str, clues: AggregateClues) -> None:
     """Apply clue-log sentence regexes to already OCR'd text."""
-    full_text = full_text.replace("，", ",").replace("．", ".")
+    full_text = full_text.replace("，", ",").replace("．", ".").replace("乙级", "Z级")
 
     for match in re.finditer(r"所有([CBASZ])级藏品的总占格数为(\d+)格", full_text):
         quality = LABEL_TO_QUALITY[match.group(1)]
@@ -647,7 +664,7 @@ def apply_clue_text(full_text: str, clues: AggregateClues) -> None:
 
     cat_pattern = "|".join(NAME_TO_CATEGORY.keys())
     for match in re.finditer(
-        rf"({cat_pattern})类藏品的平均单[价件价值]*为([\d,\.]+)\s*([KkMm万]?)",
+        rf"({cat_pattern})(?:类)?藏品的平均单[价件价值]*为([\d,\.]+)\s*([KkMm万]?)",
         full_text,
     ):
         category = NAME_TO_CATEGORY[match.group(1)]
@@ -658,12 +675,12 @@ def apply_clue_text(full_text: str, clues: AggregateClues) -> None:
             row.avg_value_tolerance = 1
             _add_raw(clues, match.group(0))
 
-    for match in re.finditer(rf"({cat_pattern})类藏品的总件数为(\d+)件?", full_text):
+    for match in re.finditer(rf"({cat_pattern})(?:类)?藏品的总件数为(\d+)件?", full_text):
         category = NAME_TO_CATEGORY[match.group(1)]
         clues.by_category.setdefault(category, StatRow()).count = int(match.group(2))
         _add_raw(clues, match.group(0))
 
-    for match in re.finditer(rf"({cat_pattern})类藏品的总占格数为(\d+)", full_text):
+    for match in re.finditer(rf"({cat_pattern})(?:类)?藏品的总占格数为(\d+)", full_text):
         category = NAME_TO_CATEGORY[match.group(1)]
         clues.by_category.setdefault(category, StatRow()).total_cells = int(
             match.group(2)
@@ -671,7 +688,7 @@ def apply_clue_text(full_text: str, clues: AggregateClues) -> None:
         _add_raw(clues, match.group(0))
 
     for match in re.finditer(
-        rf"({cat_pattern})类藏品的总价值为([\d,\.]+)\s*([KkMm万]?)", full_text
+        rf"({cat_pattern})(?:类)?藏品的总价值为([\d,\.]+)\s*([KkMm万]?)", full_text
     ):
         category = NAME_TO_CATEGORY[match.group(1)]
         value = parse_value(match.group(2) + (match.group(3) or ""))

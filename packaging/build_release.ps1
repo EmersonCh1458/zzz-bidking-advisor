@@ -41,7 +41,10 @@ if (Test-Path $DuplicateModels) { Remove-Item -Recurse -Force $DuplicateModels }
 $RequiredModels = @(
     "jev_student_int8.onnx",
     "zzz_yolo11n_v2_1.onnx",
-    "zzz_ppg_policy_v4_best.onnx"
+    "zzz_ppg_policy_v5_best.onnx",
+    "zzz_ppg_buy_v5_best.onnx",
+    "zzz_ppg_auc_v5_best.onnx",
+    "zzz_ppg_snipe_v5_best.onnx"
 )
 $ModelDirs = @(
     (Join-Path $DistDir "_internal\data\models")

@@ -15,7 +15,10 @@ class OfflineAssetsTest(unittest.TestCase):
         for name in (
             "jev_student_int8.onnx",
             "zzz_yolo11n_v2_1.onnx",
-            "zzz_ppg_policy_v4_best.onnx",
+            "zzz_ppg_policy_v5_best.onnx",
+            "zzz_ppg_buy_v5_best.onnx",
+            "zzz_ppg_auc_v5_best.onnx",
+            "zzz_ppg_snipe_v5_best.onnx",
         ):
             path = models / name
             self.assertTrue(path.is_file(), f"缺少离线模型: {path}")
@@ -36,7 +39,7 @@ class OfflineAssetsTest(unittest.TestCase):
                     "choice_logits": (1, 10),
                 },
             ),
-            "zzz_ppg_policy_v4_best.onnx": (
+            "zzz_ppg_policy_v5_best.onnx": (
                 {
                     "obs": np.zeros((1, 33), dtype=np.float32),
                     "action_mask": np.ones((1, 5), dtype=bool),
@@ -52,6 +55,34 @@ class OfflineAssetsTest(unittest.TestCase):
                 },
                 {
                     "output0": (1, 10, 8400),
+                },
+            ),
+            "zzz_ppg_buy_v5_best.onnx": (
+                {
+                    "obs": np.zeros((1, 33), dtype=np.float32),
+                    "card_feats": np.zeros((1, 12), dtype=np.float32),
+                },
+                {
+                    "buy_logits": (1, 4),
+                },
+            ),
+            "zzz_ppg_auc_v5_best.onnx": (
+                {
+                    "obs": np.zeros((1, 33), dtype=np.float32),
+                    "cards_feats": np.zeros((1, 12), dtype=np.float32),
+                    "auc_mask": np.ones((1, 4), dtype=bool),
+                },
+                {
+                    "auc_logits": (1, 4),
+                },
+            ),
+            "zzz_ppg_snipe_v5_best.onnx": (
+                {
+                    "obs": np.zeros((1, 33), dtype=np.float32),
+                    "snipe_feats": np.zeros((1, 3), dtype=np.float32),
+                },
+                {
+                    "snipe_logits": (1, 2),
                 },
             ),
         }

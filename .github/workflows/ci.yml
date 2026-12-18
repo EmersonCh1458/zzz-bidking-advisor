@@ -52,7 +52,7 @@ jobs:
           models = Path('data/models')
           expected = {
               'jev_student_int8.onnx': (50_000, 500_000),
-              'zzz_ppg_policy_v4_best.onnx': (200_000, 2_000_000),
+              'zzz_ppg_policy_v5_best.onnx': (200_000, 2_000_000),
               'zzz_yolo11n_v2_1.onnx': (2_000_000, 25_000_000),
           }
           for name, (lo, hi) in expected.items():
@@ -94,7 +94,7 @@ jobs:
           models = Path('data/models')
           expected = {
               'jev_student_int8.onnx': (50_000, 500_000),
-              'zzz_ppg_policy_v4_best.onnx': (200_000, 2_000_000),
+              'zzz_ppg_policy_v5_best.onnx': (200_000, 2_000_000),
               'zzz_yolo11n_v2_1.onnx': (2_000_000, 25_000_000),
           }
           for name, (lo, hi) in expected.items():

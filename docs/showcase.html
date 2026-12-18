@@ -1,0 +1,548 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>zzz-bidking-advisor · 60fps 动效分镜预览</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%;
+    margin: 0; padding: 0;
+    background: #f5f5f7;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Microsoft YaHei", "Segoe UI", sans-serif;
+    color: #1d1d1f;
+    overflow: hidden;
+  }
+  .stage {
+    position: relative; width: 800px; height: 450px; overflow: hidden;
+    background: radial-gradient(circle at 50% 35%, #ffffff 0%, #f5f5f7 68%, #ebebf0 100%);
+    transform-origin: top left;
+  }
+
+  .layer {
+    position: absolute; inset: 0;
+    pointer-events: none;
+    will-change: transform, opacity;
+  }
+
+  /* Caption bar */
+  .caption-wrap {
+    position: absolute; left: 0; right: 0; bottom: 20px;
+    display: flex; justify-content: center; pointer-events: none; z-index: 40;
+  }
+  .caption-pill {
+    padding: 7px 18px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.88);
+    border: 1px solid rgba(0,0,0,0.08);
+    box-shadow: 0 8px 24px rgba(0,0,0,0.08);
+    backdrop-filter: blur(10px);
+    font-size: 13px; font-weight: 600; color: #1d1d1f;
+    letter-spacing: 0.3px;
+  }
+
+  /* Panel 1/2/12: App Icon */
+  .icon-scene {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 14px;
+  }
+  .app-squircle {
+    width: 96px; height: 96px; border-radius: 24px;
+    background: linear-gradient(145deg, #181c24 0%, #0b0e14 100%);
+    box-shadow: 0 18px 36px rgba(15, 23, 42, 0.24), inset 0 1px 1px rgba(255,255,255,0.18);
+    display: flex; align-items: center; justify-content: center;
+    position: relative;
+  }
+  .app-title {
+    font-size: 18px; font-weight: 700; letter-spacing: -0.2px; color: #1d1d1f;
+  }
+  .app-sub {
+    font-size: 11px; color: #6e6e73; margin-top: -8px;
+  }
+
+  /* Click ripple */
+  .ripple {
+    position: absolute; width: 32px; height: 32px; border-radius: 50%;
+    border: 2.5px solid #f59e0b;
+    transform: translate(-50%, -50%) scale(0.2);
+    opacity: 0; z-index: 45; pointer-events: none;
+  }
+
+  /* Cursor */
+  .cursor {
+    position: absolute; width: 22px; height: 22px; z-index: 50;
+    pointer-events: none; filter: drop-shadow(0 3px 6px rgba(0,0,0,0.28));
+  }
+
+  /* Panel 4/5: GUI Launcher */
+  .gui-wrap {
+    display: flex; align-items: center; justify-content: center;
+  }
+  .gui-win {
+    width: 470px; border-radius: 12px;
+    background: #ffffff;
+    border: 1px solid rgba(0,0,0,0.10);
+    box-shadow: 0 24px 56px rgba(15,23,42,0.16);
+    overflow: hidden;
+  }
+  .gui-titlebar {
+    height: 32px; padding: 0 12px;
+    background: #f1f3f6; border-bottom: 1px solid #e5e7eb;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; font-weight: 600; color: #374151;
+  }
+  .win-btns { display: flex; gap: 10px; font-size: 11px; color: #6b7280; }
+  .gui-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
+  .gui-row {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+  }
+  .gui-card {
+    padding: 10px 12px; border-radius: 8px;
+    background: #f8fafc; border: 1px solid #e2e8f0;
+    font-size: 11px; color: #475569;
+  }
+  .gui-card b { display: block; font-size: 12px; color: #0f172a; margin-bottom: 3px; }
+  .gui-card.selected {
+    background: #fffbeb; border-color: #f59e0b;
+  }
+  .gui-actions {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding-top: 4px;
+  }
+  .gui-status {
+    font-size: 11px; color: #64748b; display: flex; align-items: center; gap: 6px;
+  }
+  .status-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: #94a3b8;
+  }
+  .gui-btn {
+    padding: 8px 18px; border-radius: 8px;
+    background: #1d1d1f; color: #ffffff;
+    font-size: 12px; font-weight: 600;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.14);
+  }
+  .gui-btn.active {
+    background: #16a34a;
+  }
+
+  /* Panel 6/7: Game + HUD */
+  .game-bg {
+    position: absolute; inset: 0; width: 800px; height: 450px; object-fit: cover;
+  }
+  .hud-fly {
+    position: absolute;
+    border-radius: 10px;
+    overflow: hidden;
+    box-shadow: 0 22px 50px rgba(0,0,0,0.35), 0 0 0 1.5px rgba(245, 176, 39, 0.65);
+    transform-origin: top left;
+    z-index: 25;
+  }
+  .hud-fly img { display: block; width: 100%; height: auto; }
+
+  /* Panel 8/9: Web Desktop + Phone */
+  .web-scene {
+    display: flex; align-items: center; justify-content: center;
+  }
+  .browser-frame {
+    width: 610px; border-radius: 11px; overflow: hidden;
+    background: #11141a;
+    border: 1px solid rgba(0,0,0,0.14);
+    box-shadow: 0 26px 60px rgba(15,23,42,0.22);
+  }
+  .browser-bar {
+    height: 22px; background: #e5e7eb; padding: 0 10px;
+    display: flex; align-items: center; gap: 6px;
+  }
+  .b-dot { width: 7px; height: 7px; border-radius: 50%; background: #cbd5e1; }
+  .b-url {
+    margin-left: 8px; flex: 1; height: 14px; border-radius: 4px;
+    background: #ffffff; font-size: 9px; line-height: 14px; padding: 0 8px; color: #64748b;
+  }
+  .browser-frame img { display: block; width: 100%; height: auto; }
+
+  .phone-frame {
+    position: absolute; right: 54px; bottom: 52px;
+    width: 142px; padding: 6px; border-radius: 22px;
+    background: #1d1d1f;
+    box-shadow: 0 24px 50px rgba(0,0,0,0.38), 0 0 0 1px rgba(255,255,255,0.15);
+    z-index: 30;
+  }
+  .phone-screen {
+    border-radius: 16px; overflow: hidden; background: #0d1016;
+  }
+  .phone-screen img { display: block; width: 100%; height: auto; }
+
+  /* Panel 10: 3 Bento Cards */
+  .bento-scene {
+    display: flex; align-items: center; justify-content: center;
+    gap: 16px; padding: 0 48px;
+  }
+  .bento-card {
+    flex: 1; height: 228px; padding: 20px 18px; border-radius: 16px;
+    background: #ffffff; border: 1px solid rgba(0,0,0,0.07);
+    box-shadow: 0 14px 34px rgba(15,23,42,0.08);
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .bento-icon {
+    width: 38px; height: 38px; border-radius: 10px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 18px; font-weight: 700;
+  }
+  .bento-card h3 { font-size: 16px; font-weight: 700; color: #1d1d1f; margin-bottom: 6px; }
+  .bento-card p { font-size: 12px; line-height: 1.5; color: #6e6e73; }
+  .bento-tag {
+    font-size: 11px; font-weight: 600; color: #0284c7;
+  }
+
+  /* Panel 11: Compact 3-Row Stack + more soon */
+  .stack-scene {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 11px;
+  }
+  .stack-row {
+    width: 390px; padding: 12px 16px; border-radius: 12px;
+    background: #ffffff; border: 1px solid rgba(0,0,0,0.07);
+    box-shadow: 0 8px 22px rgba(15,23,42,0.06);
+    display: flex; align-items: center; gap: 12px;
+    font-size: 14px; font-weight: 600; color: #1d1d1f;
+  }
+  .stack-badge {
+    width: 28px; height: 28px; border-radius: 8px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 13px; font-weight: 700; flex-shrink: 0;
+  }
+  .stack-row span.sub { margin-left: auto; font-size: 11px; font-weight: 500; color: #6e6e73; }
+  .more-soon {
+    margin-top: 4px; font-size: 12px; font-weight: 600; letter-spacing: 1px;
+    color: #86868b;
+  }
+</style>
+</head>
+<body>
+<div class="stage">
+  <!-- ① ② ③ ⑫ App Icon -->
+  <div id="iconLayer" class="layer icon-scene">
+    <div class="app-squircle">
+      <svg width="56" height="56" viewBox="0 0 64 64" fill="none">
+        <defs>
+          <linearGradient id="gGold" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#FDE68A"/>
+            <stop offset="55%" stop-color="#F59E0B"/>
+            <stop offset="100%" stop-color="#D97706"/>
+          </linearGradient>
+        </defs>
+        <path d="M14 44L10 22L22 30L32 14L42 30L54 22L50 44H14Z" stroke="url(#gGold)" stroke-width="3.6" stroke-linejoin="round" fill="rgba(245,158,11,0.14)"/>
+        <path d="M16 50H48" stroke="#38BDF8" stroke-width="3.6" stroke-linecap="round"/>
+        <circle cx="32" cy="14" r="3" fill="#38BDF8"/>
+      </svg>
+    </div>
+    <div class="app-title">zzz-bidking-advisor</div>
+    <div class="app-sub">100% Offline · 0 VRAM · Read-Only</div>
+  </div>
+
+  <!-- ③ ④ ⑤ Real GUI 控制盒（全貌 -> 放大聚焦顶部操作区） -->
+  <div id="guiLayer" class="layer" style="opacity:0;">
+    <div id="guiBox" style="position:absolute;overflow:hidden;border-radius:10px;box-shadow:0 24px 56px rgba(15,23,42,0.24),0 0 0 1px rgba(0,0,0,0.12);transform-origin:top left;">
+      <img id="guiImg" src="assets/storyboard/gui_real.png" style="display:block;width:100%;height:auto;" alt="ZZZ Bidking Advisor 控制台"/>
+    </div>
+  </div>
+
+  <!-- ⑦ ⑧ ⑨ Real Game Footage + HUD Composite Frame (shrinks in ⑧⑨!) -->
+  <div id="gameFrame" class="layer" style="opacity:0;overflow:hidden;transform-origin:top left;">
+    <img id="gameBg" class="game-bg" src="assets/storyboard/final/f_000.jpg" alt=""/>
+    <div id="hudInGame" style="position:absolute;left:98px;top:4px;width:256px;border-radius:8px;overflow:hidden;box-shadow:0 10px 28px rgba(0,0,0,0.55),0 0 0 1.5px rgba(245,176,39,0.65);opacity:0;">
+      <img src="assets/storyboard/hud_final.png" style="display:block;width:100%;height:auto;" alt=""/>
+    </div>
+  </div>
+
+  <!-- ⑥ Flying HUD Hero (centers in ⑥, flies into gameFrame in ⑦) -->
+  <div id="hudFly" class="hud-fly" style="opacity:0;">
+    <img id="hudImg" src="assets/storyboard/hud_final.png" alt=""/>
+  </div>
+
+  <!-- ⑨ Tri-screen co-display: Web Desktop + Mobile alongside shrunken Game+HUD -->
+  <div id="webLayer" class="layer" style="opacity:0;">
+    <div id="browserFrame" class="browser-frame" style="position:absolute;right:86px;top:38px;width:360px;">
+      <div class="browser-bar">
+        <span class="b-dot" style="background:#ef4444"></span>
+        <span class="b-dot" style="background:#f59e0b"></span>
+        <span class="b-dot" style="background:#22c55e"></span>
+        <div class="b-url">网页大屏副屏 · 12×10 透视盘面</div>
+      </div>
+      <img src="assets/web_console_preview.png" alt=""/>
+    </div>
+    <div id="phoneFrame" class="phone-frame" style="right:28px;bottom:56px;width:118px;opacity:0;">
+      <div class="phone-screen">
+        <img src="assets/storyboard/web_mobile_preview.png" alt=""/>
+      </div>
+    </div>
+  </div>
+
+  <!-- ⑩ 3 Bento Cards -->
+  <div id="bentoLayer" class="layer bento-scene" style="opacity:0;">
+    <div id="bc0" class="bento-card">
+      <div>
+        <div class="bento-icon" style="background:#e0f2fe;color:#0284c7;">⊞</div>
+        <h3 style="margin-top:12px;">随时看详细</h3>
+        <p>12×10 实时遮挡估价、概率分布直方图与 12 角色联动。</p>
+      </div>
+      <div class="bento-tag">大屏 / 手机副屏</div>
+    </div>
+    <div id="bc1" class="bento-card">
+      <div>
+        <div class="bento-icon" style="background:#fef3c7;color:#d97706;">◈</div>
+        <h3 style="margin-top:12px;">HUD 实时跟</h3>
+        <p>置顶鼠标穿透、25% 溢价分红精算与 PPG v5.1 影子对照。</p>
+      </div>
+      <div class="bento-tag" style="color:#d97706;">单屏零打扰</div>
+    </div>
+    <div id="bc2" class="bento-card">
+      <div>
+        <div class="bento-icon" style="background:#dcfce7;color:#16a34a;">⚡</div>
+        <h3 style="margin-top:12px;">6 ONNX · 0 VRAM</h3>
+        <p>静止帧缓存 ~2.6ms，25 变体头像识别，纯离线不抢显存。</p>
+      </div>
+      <div class="bento-tag" style="color:#16a34a;">更轻更快更稳</div>
+    </div>
+  </div>
+
+  <!-- ⑪ Compact 3-Row List + more soon -->
+  <div id="stackLayer" class="layer stack-scene" style="opacity:0;">
+    <div id="sr0" class="stack-row">
+      <div class="stack-badge" style="background:#e0f2fe;color:#0284c7;">⊞</div>
+      <span>随时看详细</span>
+      <span class="sub">Web 控制台 · 手机副屏</span>
+    </div>
+    <div id="sr1" class="stack-row">
+      <div class="stack-badge" style="background:#fef3c7;color:#d97706;">◈</div>
+      <span>HUD 实时跟</span>
+      <span class="sub">置顶穿透 · 25% 分红</span>
+    </div>
+    <div id="sr2" class="stack-row">
+      <div class="stack-badge" style="background:#dcfce7;color:#16a34a;">⚡</div>
+      <span>更优性能，识别更快</span>
+      <span class="sub">6 ONNX · 0 VRAM</span>
+    </div>
+    <div id="moreSoon" class="more-soon">more soon ...</div>
+  </div>
+
+  <!-- Pointer & Ripple -->
+  <div id="ripple" class="ripple"></div>
+  <svg id="cursor" class="cursor" viewBox="0 0 24 24" style="opacity:0;">
+    <path d="M5 3L19 12L12 14L9 21L5 3Z" fill="#1d1d1f" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round"/>
+  </svg>
+
+  <!-- Bottom Narrative Caption -->
+  <div id="captionWrap" class="caption-wrap" style="opacity:0;">
+    <div id="captionText" class="caption-pill">足够轻，足够易用</div>
+  </div>
+</div>
+
+<script>
+const DURATION = 10800; // 10.8s @ 15fps = 162 frames
+const clamp = (x, a=0, b=1) => Math.max(a, Math.min(b, x));
+const seg = (t, a, b) => clamp((t - a) / (b - a));
+const easeOut = t => 1 - Math.pow(1 - t, 3);
+const easeInOut = t => t < 0.5 ? 4*t*t*t : 1 - Math.pow(-2*t + 2, 3)/2;
+const lerp = (a, b, t) => a + (b - a) * t;
+const pad3 = n => String(n).padStart(3, '0');
+
+function fitStage() {
+  const s = document.querySelector('.stage');
+  const scale = Math.min(window.innerWidth / 800, window.innerHeight / 450);
+  const dx = (window.innerWidth - 800 * scale) / 2;
+  const dy = (window.innerHeight - 450 * scale) / 2;
+  s.style.transform = `translate(${dx}px, ${dy}px) scale(${scale})`;
+}
+window.addEventListener('resize', fitStage);
+fitStage();
+
+window.seekTime = function(tMs) {
+  const t = ((tMs % DURATION) + DURATION) % DURATION;
+
+  const iconL = document.getElementById('iconLayer');
+  const guiL = document.getElementById('guiLayer');
+  const guiImg = document.getElementById('guiImg');
+  const gameF = document.getElementById('gameFrame');
+  const hudInGame = document.getElementById('hudInGame');
+  const hudF = document.getElementById('hudFly');
+  const webL = document.getElementById('webLayer');
+  const browserF = document.getElementById('browserFrame');
+  const phoneF = document.getElementById('phoneFrame');
+  const bentoL = document.getElementById('bentoLayer');
+  const stackL = document.getElementById('stackLayer');
+  const cursor = document.getElementById('cursor');
+  const ripple = document.getElementById('ripple');
+  const capW = document.getElementById('captionWrap');
+  const capT = document.getElementById('captionText');
+
+  // Reset visibilities
+  iconL.style.opacity = 0; guiL.style.opacity = 0;
+  gameF.style.opacity = 0; hudInGame.style.opacity = 0;
+  hudF.style.opacity = 0; webL.style.opacity = 0; phoneF.style.opacity = 0;
+  bentoL.style.opacity = 0; stackL.style.opacity = 0;
+  cursor.style.opacity = 0; ripple.style.opacity = 0; capW.style.opacity = 0;
+
+  // ①~③ 0..1900ms: App icon -> cursor click -> zoom in
+  if (t < 1900) {
+    const pIn = easeOut(seg(t, 0, 450));
+    const pZoom = easeInOut(seg(t, 1450, 1900));
+    iconL.style.opacity = 1 - pZoom;
+    iconL.style.transform = `scale(${lerp(0.92, 1.0, pIn) + pZoom * 1.9})`;
+
+    if (t >= 600 && t < 1550) {
+      const pm = easeInOut(seg(t, 600, 1150));
+      cursor.style.opacity = 1 - seg(t, 1400, 1550);
+      const clickScale = (t >= 1180 && t <= 1350) ? 0.85 : 1.0;
+      cursor.style.transform = `translate(${lerp(520, 404, pm)}px, ${lerp(330, 206, pm)}px) scale(${clickScale})`;
+    }
+    if (t >= 1180 && t < 1550) {
+      const pr = easeOut(seg(t, 1180, 1550));
+      ripple.style.left = '400px'; ripple.style.top = '204px';
+      ripple.style.opacity = 1 - pr;
+      ripple.style.transform = `translate(-50%,-50%) scale(${lerp(0.3, 2.2, pr)})`;
+    }
+  }
+
+  // ③~⑤ 1600..3850ms: ③控制盒全貌 -> ④瞬间放大聚焦顶部操作区 -> ⑤点击「▶ 开始持续捕获」
+  if (t >= 1600 && t < 3850) {
+    const pIn = easeOut(seg(t, 1600, 1950));
+    const pZoomTop = easeInOut(seg(t, 2300, 2700));
+    const pOut = easeInOut(seg(t, 3520, 3850));
+    guiL.style.opacity = pIn * (1 - pOut);
+
+    const box = document.getElementById('guiBox');
+    const w = lerp(324, 700, pZoomTop) * lerp(0.84, 1.0, pIn) * (1 + 0.08 * pOut);
+    const cropH = lerp(854, 240, pZoomTop);
+    const gx = lerp(238, 50, pZoomTop);
+    const gy = lerp(16, 68, pZoomTop);
+    box.style.left = `${gx.toFixed(1)}px`;
+    box.style.top = `${gy.toFixed(1)}px`;
+    box.style.width = `${w.toFixed(1)}px`;
+    box.style.height = `${(w * cropH / 694).toFixed(1)}px`;
+
+    const clicked = t >= 3120;
+    guiImg.src = clicked ? 'assets/storyboard/gui_real_active.png' : 'assets/storyboard/gui_real.png';
+
+    if (t >= 2550 && t < 3550) {
+      const pm = easeInOut(seg(t, 2550, 3020));
+      cursor.style.opacity = seg(t, 2550, 2680) * (1 - seg(t, 3380, 3550));
+      const cScale = (t >= 3080 && t <= 3240) ? 0.85 : 1.0;
+      cursor.style.transform = `translate(${lerp(360, 484, pm)}px, ${lerp(290, 173, pm)}px) scale(${cScale})`;
+    }
+    if (t >= 3080 && t < 3450) {
+      const pr = easeOut(seg(t, 3080, 3450));
+      ripple.style.left = '484px'; ripple.style.top = '173px';
+      ripple.style.opacity = 1 - pr;
+      ripple.style.transform = `translate(-50%,-50%) scale(${lerp(0.3, 1.9, pr)})`;
+    }
+
+    capW.style.opacity = easeOut(seg(t, 1850, 2100)) * (1 - pOut);
+    capT.textContent = clicked ? '一点即启，零配置待命' : (pZoomTop > 0.5 ? '单双屏切换、战报开关，一屏掌控' : '开箱即用，轻到几乎无感');
+  }
+
+  // ⑥~⑨ 3520..7750ms:
+  // ⑥ 从捕获按钮 (484,173) 原位平滑放大到居中 HUD -> ⑦ 飞到实机画面左上角 -> ⑧⑨ 三端并立！
+  if (t >= 3520 && t < 7750) {
+    const pHudIn = easeOut(seg(t, 3520, 4050));
+    const pFly = easeInOut(seg(t, 4550, 5150));
+    const pGameIn = easeOut(seg(t, 4600, 5050));
+    const pShrink = easeInOut(seg(t, 5850, 6500));
+    const pWebIn = easeOut(seg(t, 6150, 6650));
+    const pPhone = easeOut(seg(t, 6450, 6950));
+    const pOut = easeInOut(seg(t, 7450, 7750));
+
+    // Continuous 24-frame game video playback across ⑦~⑨
+    const fIdx = Math.min(23, Math.floor(seg(t, 4600, 7750) * 23));
+    document.getElementById('gameBg').src = `assets/storyboard/final/f_${pad3(fIdx)}.jpg`;
+
+    // Game frame shrinks from full (800x450 at 0,0) -> left card (scale 0.44 at left:26, top:96)
+    gameF.style.opacity = pGameIn * (1 - pOut);
+    const gScale = lerp(1.0, 0.44, pShrink);
+    const gX = lerp(0, 26, pShrink);
+    const gY = lerp(0, 96, pShrink);
+    gameF.style.transform = `translate(${gX.toFixed(1)}px, ${gY.toFixed(1)}px) scale(${gScale.toFixed(4)})`;
+    gameF.style.borderRadius = `${(pShrink * 22).toFixed(1)}px`;
+    gameF.style.boxShadow = pShrink > 0.05 ? '0 22px 48px rgba(15,23,42,0.22)' : 'none';
+
+    // Flying HUD morphs from clicked button (429,155 w=110) -> center hero (180,125 w=440) -> real HUD (102,2 w=172)
+    if (t < 5400) {
+      const pFade = 1 - seg(t, 5120, 5400);
+      hudF.style.opacity = pHudIn * pFade;
+      const w = (t < 4100) ? lerp(110, 440, pHudIn) : lerp(440, 172, pFly);
+      const lx = (t < 4100) ? lerp(429, 180, pHudIn) : lerp(180, 102, pFly);
+      const ty = (t < 4100) ? lerp(155, 125, pHudIn) : lerp(125, 2, pFly);
+      hudF.style.width = `${w.toFixed(1)}px`;
+      hudF.style.left = `${lx.toFixed(1)}px`;
+      hudF.style.top = `${ty.toFixed(1)}px`;
+      hudF.style.transform = 'none';
+    }
+
+    // Web Desktop + Mobile pop up alongside the shrunken Game+HUD!
+    if (t >= 6100) {
+      webL.style.opacity = pWebIn * (1 - pOut);
+      browserF.style.transform = `translateX(${lerp(40, 0, pWebIn).toFixed(1)}px) scale(${lerp(0.9, 1.0, pWebIn).toFixed(4)})`;
+      phoneF.style.opacity = pPhone * (1 - pOut);
+      phoneF.style.transform = `translateY(${lerp(110, 0, pPhone).toFixed(1)}px)`;
+    }
+
+    capW.style.opacity = pHudIn * (1 - pOut);
+    if (t < 4600) capT.textContent = '算账比人冷静，一眼看穿盲盒底价';
+    else if (t < 6050) capT.textContent = '置顶穿透，不抢显存，不挡操作';
+    else capT.textContent = '桌面 HUD · 网页大屏 · 手机副屏，随心切换';
+  }
+
+  // ⑩ 7550..9000ms: Zoom out + 展开 3 张 Bento 卡片
+  if (t >= 7550 && t < 9000) {
+    const pIn = easeOut(seg(t, 7550, 8000));
+    const pOut = easeInOut(seg(t, 8700, 9000));
+    bentoL.style.opacity = pIn * (1 - pOut);
+    bentoL.style.transform = `scale(${lerp(1.12, 1.0, pIn) - pOut * 0.12})`;
+
+    [0, 1, 2].forEach(idx => {
+      const card = document.getElementById('bc' + idx);
+      const stagger = easeOut(seg(t, 7600 + idx * 90, 8050 + idx * 90));
+      card.style.transform = `translateY(${lerp(24, 0, stagger).toFixed(1)}px)`;
+    });
+
+    capW.style.opacity = pIn * (1 - pOut);
+    capT.textContent = '一目了然';
+  }
+
+  // ⑪ 8850..10250ms: 缩小成 3 行队列 + more soon...
+  if (t >= 8850 && t < 10250) {
+    const pIn = easeOut(seg(t, 8850, 9250));
+    const pOut = easeInOut(seg(t, 9950, 10250));
+    stackL.style.opacity = pIn * (1 - pOut);
+    stackL.style.transform = `scale(${lerp(1.1, 1.0, pIn) - pOut * 0.18})`;
+
+    [0, 1, 2].forEach(idx => {
+      const row = document.getElementById('sr' + idx);
+      const st = easeOut(seg(t, 8900 + idx * 90, 9300 + idx * 90));
+      row.style.transform = `translateY(${lerp(16, 0, st).toFixed(1)}px)`;
+    });
+    document.getElementById('moreSoon').style.opacity = easeOut(seg(t, 9300, 9600));
+  }
+
+  // ⑫ 10100..10800ms: 收拢回 App Icon 无缝循环
+  if (t >= 10100) {
+    const pIn = easeOut(seg(t, 10100, 10500));
+    iconL.style.opacity = pIn;
+    iconL.style.transform = `scale(${lerp(0.84, 0.92, pIn)})`;
+  }
+};
+
+if (!location.search.includes('manual=1')) {
+  let start = null;
+  function tick(ts) {
+    if (!start) start = ts;
+    window.seekTime((ts - start) % DURATION);
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+} else {
+  window.seekTime(0);
+}
+</script>
+</body>
+</html>

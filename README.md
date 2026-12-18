@@ -1,30 +1,80 @@
+<div align="center">
+
 # 绝区零 · 拍卖大亨战术顾问 (`zzz-bidking-advisor`)
 
-![License](https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-orange)
+**100% 纯离线 · 零显存占用 · 只读屏幕的《绝区零》拍卖大亨实时决策辅助系统**
+
+[![License](https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-orange)](LICENSE)
 ![Platform](https://img.shields.io/badge/Platform-Windows-blue)
 ![Offline](https://img.shields.io/badge/Network-100%25_Offline-green)
-![Models](https://img.shields.io/badge/ONNX_Models-%3C19MB_%7C_0_VRAM-blueviolet)
+![Models](https://img.shields.io/badge/6_ONNX_Models-%3C13MB_%7C_0_VRAM-blueviolet)
 [![GitHub Release](https://img.shields.io/github/v/release/EmersonCh1458/zzz-bidking-advisor?include_prereleases&style=flat-square&label=Release&color=blue)](https://github.com/EmersonCh1458/zzz-bidking-advisor/releases)
+
+<br/>
+
+[![下载最新绿色版 (GitHub Releases)](https://img.shields.io/badge/立即下载绿色便携版-GitHub_Releases-2ea44f?style=for-the-badge&logo=github&logoColor=white)](https://github.com/EmersonCh1458/zzz-bidking-advisor/releases/latest)
+&nbsp;
+[技术原理与边界](README/实现.md) · [反馈与脱敏包](README/反馈与遥测.md) · [实机测试指引](docs/测试教程.txt)
+
+<br/>
+
+<img src="docs/assets/demo_hud.gif" width="88%" alt="控制盒一键启动 → 实机置顶 HUD → 网页大屏 + 手机副屏三端协同演示"/>
+
+<br/><sub>▲ 一点即启：桌面控制盒 → 实机 1:1 置顶 HUD → 网页大屏 / 手机副屏三端协同（<a href="docs/showcase.html">60fps HTML 版</a>）</sub>
+
+</div>
+
+---
 
 > **打《绝区零》拍卖大亨还在凭感觉瞎喊价、来回点格子翻图鉴、算不清对面是不是在演、最后总在 +200 万上头接盘？**
 >
-> **ZZZ Bidking Advisor (`zzz-bidking-advisor`)** 给你一个置顶半透明、可鼠标穿透的战术悬浮窗：**100% 纯离线、只读屏幕、绝不注入任何键鼠操作**——扫一眼就知道这盒大概值多少、该买哪张线索、最后到底该按几次加价，还是果断收手让对手亏钱给你发 **25% 溢价分红**！
+> **ZZZ Bidking Advisor (`zzz-bidking-advisor`)** 提供一个置顶半透明、可鼠标穿透的战术悬浮窗与局域网副屏控制台：**100% 纯离线、只读屏幕、绝不注入任何键鼠操作**——扫一眼就知道这盒大概值多少、该买哪张线索、最后到底该按几次加价，还是果断收手让对手亏钱给你发 **25% 溢价分红**。
 
 ---
 
-## 一、它靠什么比手算更稳、比传统脚本更轻？
+## 一、双端实战界面一览
 
-我们将**全栈自建视觉管线**与**双轨概率决策引擎**塞进了不到 **19 MB** 的离线模型包里，做到**不抢游戏显卡显存（0 VRAM 决策推理）、不锁死屏幕比例、不联网零隐私顾虑**：
-
-- **任意比例自动识别，PC 宽屏与手机投屏都能认**：告别早年死锁 `16:9` 的固定截图区——自训练 **YOLO11n v2.1（10.17 MB ONNX）** 先在画面中动态定位棋盘、头像、线索卡与终局面板，协同 **RapidOCR** 与向量化 12×10 网格/特征匹配，无论无边框桌面窗口、超宽屏还是 `20:9` 手机投屏都能稳定识别；配合静止帧差分缓存（未变帧仅约 `2.6 ms`），日常挂机极低 CPU 占用。
-- **快慢双轨协同，算账比人冷静**：算法层基于开发者实录的 **30+ 场完整对局录像**与公开社区机制独立推导建模。常规局面由 **Jev 轻量网络（`dual_cnn_cross_v6_2`，约 118 KB CPU INT8 ONNX，0 VRAM）** 约 `1 ms` 给出宏观估值与前瞻参考；遇到胶着残局或低置信画面自动切换 **System 2 约束蒙特卡洛** 精细推演——严格结合官方「溢价 25% 分红」与场馆 `+50万 / +200万` 按钮步长，告诉你什么时候该加价压过领先者，什么时候躺拿分红反而赚更多。终拍阶段另并行运行 **PPG v4（`zzz_ppg_policy_v4_best.onnx`，约 583 KB）Shadow 只读观测模式**，仅作旁路参考、不覆盖主决策链路。
-- **12 位竞拍角色全自动联动**：开局自动识别 `1P~4P` 阵容（支持同局多人选同一角色），把挽昼高星线索、卡芙卡 Z 级总数锁定、菲欧妮 R2~R4 抢拍高威胁等机制算进模型；若开局动画晃动导致犹豫，R1 结束前在网页控制台点一下头像即可从 Top-4 候选中手动修正。
-- **桌面原生悬浮窗 + 手机局域网副屏**：单屏玩家用超轻量原生 Win32 置顶 HUD（默认对 OBS/截屏隐身，鼠标全穿透不误触）；双屏或习惯用手机看 12×10 透视盘面的玩家，同 Wi-Fi 下浏览器直连控制台即可看到每块遮挡的期望均价。
-- **零门槛控制盒 + 赛后自动盘点**：告别黑框终端，双击单个 `.exe` 即可切换单/双屏与本地日志开关；每局结算 HUD 自动切出真实总价、获拍者盈亏与 C/B/A/S/Z 件数盘点，复盘一目了然。
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <b>单屏推荐：原生 Win32 置顶悬浮窗</b><br/>
+      <sub>鼠标穿透 · 对 OBS/截屏隐身 · 第 4 行直出 PPG v5.1 Shadow 建议</sub><br/><br/>
+      <img src="docs/assets/hud_overlay_preview.png" width="100%" alt="Win32 置顶悬浮窗实机效果图"/>
+    </td>
+    <td width="50%" align="center">
+      <b>双屏 / 手机副屏：网页战术控制台</b><br/>
+      <sub>12×10 遮挡透视估价 · 概率密度直方图 · 态势主卡与手修线索</sub><br/><br/>
+      <img src="docs/assets/web_console_preview.png" width="100%" alt="网页端战术控制台效果图"/>
+    </td>
+  </tr>
+</table>
 
 ---
 
-## 二、12 位竞拍角色全覆盖
+## 二、核心架构与决策管线
+
+全栈自建视觉管线与双轨概率决策引擎压缩在 **6 个离线 ONNX 模型（合计约 12.1 MB，0 VRAM 推理）** 中，不抢游戏显卡显存、不锁死屏幕比例、零出站网络请求：
+
+```mermaid
+flowchart LR
+    A["无边框屏幕只读采集<br/>(静止帧差分缓存)"] --> B["YOLO11n v2.1 动态定位<br/>(10.17 MB ONNX)"]
+    B --> C["RapidOCR + 12×10 网格<br/>+ 25 变体头像识别"]
+    C --> D["实时 MatchState<br/>(线索 / 角色 / 出价 / 倒计时)"]
+    D --> E1["System 1: Jev INT8<br/>(118 KB · ~1ms 宏观估值)"]
+    D --> E2["System 2: 约束蒙特卡洛<br/>(12×10 尺寸与经济规则推演)"]
+    D --> E3["PPG v5.1 四头影子模型<br/>(Buy / Auc / Snipe / Final + S2纠偏)"]
+    E1 & E2 & E3 --> F["桌面置顶 HUD + Web 副屏<br/>+ 赛后战报 settlements.jsonl"]
+```
+
+- **任意比例动态适配**：自训练 **YOLO11n v2.1** 动态定位棋盘、头像、线索卡与终局面板，协同 **RapidOCR** 与向量化 12×10 网格匹配，无边框桌面窗口、超宽屏或手机投屏都能稳定识别。
+- **快慢双轨 + PPG v5.1 全流程影子策略**：
+  - 主决策由 **Jev INT8（`jev_student_int8.onnx`）** + **System 2 约束蒙特卡洛** 协同给出期望总价、`P25~P75` 区间、建议上限与明确加价/弃权指令（严格计入 **25% 溢价分红** 与场馆步长）。
+  - 并行运行 **PPG v5.1 四头影子模型**（`buy` / `auc` / `snipe` / `policy`），覆盖 R1~R4 线索购买、线索拍卖、抢拍决策与终局 S2 估值纠偏，在 HUD 第 4 行与网页端「态势」页同步对照。
+- **25 变体角色全自动联动**：开局识别 `1P~4P` 阵容（支持同局重复角色），R1 结束前可在网页端头像旁从 Top-4 候选一键纠偏。
+
+---
+
+## 三、12 位竞拍角色全覆盖
 
 <table>
   <tr>
@@ -47,48 +97,35 @@
 
 ---
 
-## 三、三步直接开用
-
-[![Get it from GitHub Releases](https://img.shields.io/badge/Get_it_from-GitHub_Releases-2ea44f?style=for-the-badge&logo=github&logoColor=white)](https://github.com/EmersonCh1458/zzz-bidking-advisor/releases)
+## 四、三步直接开用
 
 ### 方式一：绿色便携版（推荐，免装 Python / Git）
 
-1. 前往 [**GitHub Releases（点此直达最新版本下载）**](https://github.com/EmersonCh1458/zzz-bidking-advisor/releases/latest) 下载最新压缩包（已内置离线三 ONNX 模型，后续模型更新亦通过 Releases 分发）；
+1. 前往 [**GitHub Releases 最新版本**](https://github.com/EmersonCh1458/zzz-bidking-advisor/releases/latest) 下载压缩包（已内置全套 6 个离线 ONNX 模型与 25 张角色变体图）；
 2. 将《绝区零》显示模式设为 **「无边框窗口」**；
 3. 解压后双击 **`ZZZ-Bidking-Advisor.exe`** 打开桌面控制盒：
    - 一键切换 **单屏模式（置顶 HUD） / 双屏模式（网页控制台）**；
-   - 按需开关本地运行日志与战报保存（`playtest/runs/settlements.jsonl`）；
+   - 按需开启本地运行日志与赛后真值战报（`playtest/settlements.jsonl`）；
    - 遇到异常或误识别时，底部可直接按时间范围导出**本地脱敏诊断包**，通过 **GitHub Issues** 反馈。
 
 ### 方式二：源码运行（开发者）
 
-1. 克隆仓库并进入项目目录：
+```powershell
+git clone https://github.com/EmersonCh1458/zzz-bidking-advisor.git
+cd zzz-bidking-advisor
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e .
 
-   ```powershell
-   git clone https://github.com/EmersonCh1458/zzz-bidking-advisor.git
-   cd zzz-bidking-advisor
-   ```
+# 启动控制盒 / 原生悬浮窗模式
+.\启动悬浮窗.bat
 
-2. 创建并激活虚拟环境，安装项目依赖：
+# 仅本机访问 + 终端日志
+.\启动悬浮窗.bat --local-only --console
 
-   ```powershell
-   python -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   pip install -e .
-   ```
-
-3. 启动程序（将《绝区零》设为「无边框窗口」）：
-
-   ```powershell
-   # 启动控制盒 / 原生悬浮窗模式
-   .\启动悬浮窗.bat
-
-   # 仅本机访问 + 终端日志
-   .\启动悬浮窗.bat --local-only --console
-
-   # 仅启动后端与网页控制台
-   .\启动.bat --local-only --open-browser
-   ```
+# 仅启动后端与网页控制台
+.\启动.bat --local-only --open-browser
+```
 
 ### 悬浮窗常用热键
 
@@ -101,22 +138,30 @@
 
 ---
 
-## 四、深入原理与问题反馈
+## 五、赛后真值盘点与复盘工具
 
-- **[技术架构、学术边界与工程实现（README/实现.md）](README/实现.md)**：双轨决策路由、自建视觉管线、模型量化、以及算法层与视觉层的完整学术级局限性剖析。
-- **问题反馈**：本工具运行期**100% 离线、零出站网络请求**。如遇误识别或建议 Bug，欢迎用控制盒导出脱敏诊断包后在 **GitHub Issues** 提交。
+每局结算界面（Debrief）会自动识别盲盒总价、获拍者成本/净利与全盒品质分布，原地补全写入 `playtest/settlements.jsonl`，并可运行 `python playtest/analyze_playtest.py` 一键统计 MC 误差与 PPG Shadow 反事实避坑/抓漏战绩。
+
+<div align="center">
+  <img src="docs/assets/debrief_preview.png" width="76%" alt="赛后结算真值盘点实机图"/>
+</div>
+
+- 深入阅读：
+  - **[技术架构、学术边界与工程实现（README/实现.md）](README/实现.md)**
+  - **[问题反馈与本地脱敏诊断说明（README/反馈与遥测.md）](README/反馈与遥测.md)**
+  - **[1P 视觉信号审计记录（research/1P_VISION_SIGNAL_AUDIT.md）](research/1P_VISION_SIGNAL_AUDIT.md)**
 
 ---
 
-## 五、三条实用边界（先说在前面）
+## 六、三条实用边界
 
 1. **只提供冷静期望，不承诺每把必赚**：估值基于实录样本统计与离线模拟，真随机发牌本身方差很大，加上真人对手最后 5 秒压秒或钓鱼抬价的心理博弈，建议把它当作“防上头算账参谋”。
-2. **显示模式与清晰度底线**：Windows 独占全屏下所有外部置顶窗都会被遮挡，必须用「无边框窗口」；软件已摆脱 `16:9` 固定比例限制，但建议游戏或投屏垂直清晰度在 `720p` 及以上，画面糊化会直接拉低小字 OCR 准确度。
+2. **显示模式与清晰度底线**：Windows 独占全屏下所有外部置顶窗都会被遮挡，必须用「无边框窗口」；建议游戏或投屏垂直清晰度在 `720p` 及以上，画面糊化会直接拉低小字 OCR 准确度。
 3. **转场闪烁有 1~2 帧稳态等待**：回合切换特效、抢拍横幅弹出时一致性闸门会主动拦截异常抖动，画面稳定 1~2 帧后即恢复刷新。
 
 ---
 
-## 六、合规边界与协议说明
+## 七、合规边界与协议说明
 
 - **离线只读声明**：严格限定为本地纯离线只读屏幕分析与概率参考工具，**绝不读取游戏内存、不注入进程、不模拟键鼠操作，亦不发起任何出站网络请求**。
 - **协议与素材归属**：

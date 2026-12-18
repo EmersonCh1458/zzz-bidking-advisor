@@ -288,6 +288,53 @@ class AnalyzePlaytestFilterTests(unittest.TestCase):
         self.assertIn("低保底护栏触发: 1", out)
         self.assertIn("与终局主建议动作一致: 1 / 2 (50.0%)", out)
 
+    def test_ocr_clue_text_handles_industrial_without_lei_and_yi_tier(self) -> None:
+        from zzz_auction.ocr_parsers import NAME_TO_CATEGORY, apply_clue_text
+        from zzz_auction.ppg_policy import resolve_ppg_model_path
+
+        clues = AggregateClues()
+        apply_clue_text("所有乙级藏品的总数量为2件；工业物资藏品的平均单件价值为5,940", clues)
+        self.assertEqual(clues.by_quality[5].count, 2)
+        ind_cat = NAME_TO_CATEGORY["工业物资"]
+        self.assertAlmostEqual(clues.by_category[ind_cat].avg_value or 0.0, 5940.0)
+        self.assertEqual(resolve_ppg_model_path().name, "zzz_ppg_policy_v5_best.onnx")
+
+    def test_debrief_animation_partial_frame_upgrades_in_place_when_complete(self) -> None:
+        engine = AppEngine()
+        engine._match_id = "match_partial_anim"
+        partial = DebriefGroundTruth(
+            outcome="won",
+            winner_name="EmilaCiallo",
+            box_value=25_000,
+            winner_cost=3_307_000,
+            winner_profit=-3_282_000,
+            player_pnls={},
+            is_complete=False,
+        )
+        complete = DebriefGroundTruth(
+            outcome="won",
+            winner_name="EmilaCiallo",
+            box_value=3_393_048,
+            winner_cost=3_307_000,
+            winner_profit=86_048,
+            player_pnls={"1P": 86_048, "2P": -30_000, "3P": -30_000, "4P": -26_000},
+            is_complete=True,
+        )
+        s1 = MatchState(screen_type="debrief", round_num=5, phase="结算", debrief=partial)
+        s2 = MatchState(screen_type="debrief", round_num=5, phase="结算", debrief=complete)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = Path(tmpdir) / "settlements.jsonl"
+            with patch.dict(os.environ, {"ZZZ_SETTLEMENT_LOG": str(log_path)}):
+                self.assertTrue(engine._write_settlement(s1, None, None, fallback=False))
+                self.assertTrue(engine._write_settlement(s2, None, None, fallback=False))
+                # Already complete -> subsequent frames are ignored
+                self.assertFalse(engine._write_settlement(s2, None, None, fallback=False))
+            lines = [json.loads(x) for x in log_path.read_text(encoding="utf-8").splitlines() if x.strip()]
+            self.assertEqual(len(lines), 1)
+            self.assertTrue(lines[0]["ground_truth"]["is_complete"])
+            self.assertEqual(lines[0]["ground_truth"]["box_value"], 3_393_048)
+            self.assertEqual(lines[0]["ground_truth"]["winner_profit"], 86_048)
+
 
 if __name__ == "__main__":
     unittest.main()

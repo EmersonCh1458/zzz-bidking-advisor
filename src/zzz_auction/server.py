@@ -107,6 +107,9 @@ class AppEngine:
         if not hasattr(self, "_run_id"):
             self._run_id = os.environ.get("ZZZ_PLAYTEST_RUN_ID", "")
         self._settlement_recorded = False
+        self._settlement_recorded_complete = False
+        self._settlement_best_sig: Tuple[bool, int, int] = (False, 0, 0)
+        self._last_ppg_log_sig: Optional[Tuple[Any, ...]] = None
         self._pending_settlement_row: Optional[dict] = None
         self._pending_settlement_match_id: Optional[str] = ""
         self._settlement_skip_logged_for: str = ""
@@ -306,6 +309,9 @@ class AppEngine:
             self.last_prediction = None
             self._pred_signature = None
             self._settlement_recorded = False
+            self._settlement_recorded_complete = False
+            self._settlement_best_sig = (False, 0, 0)
+            self._last_ppg_log_sig = None
             self._warmup_since = 0.0
             self._warmup_logged = False
         if state.screen_type in ("matching_confirm", "debrief") or state.in_auction:
@@ -402,7 +408,8 @@ class AppEngine:
         ``is_complete`` is stricter than the HUD: the live OCR can keep the
         quality grid incomplete while the profit column is already final.
         Writing only on ``is_complete`` is what silently dropped whole live
-        sessions, so a parsed PnL table is enough to persist the row.
+        sessions, so a parsed PnL table is enough to persist the row (and
+        later complete frames upgrade it in-place via ``upsert=True``).
         """
         return bool(
             gt is not None
@@ -417,6 +424,14 @@ class AppEngine:
             )
         )
 
+    @staticmethod
+    def _debrief_progress_sig(gt: DebriefGroundTruth) -> Tuple[bool, int, int]:
+        return (
+            bool(gt.is_complete),
+            len(gt.player_pnls or {}),
+            int(gt.box_value or 0),
+        )
+
     def _write_settlement(
         self,
         state: MatchState,
@@ -424,10 +439,15 @@ class AppEngine:
         advice: Optional[dict],
         fallback: bool,
     ) -> bool:
-        if self._settlement_recorded or not self._match_id:
+        if self._settlement_recorded_complete or not self._match_id:
             return False
         gt = state.debrief or self._last_debrief_gt
         if not self._debrief_has_result(gt):
+            return False
+        assert gt is not None
+        sig = self._debrief_progress_sig(gt)
+        is_update = self._settlement_recorded
+        if is_update and sig <= self._settlement_best_sig:
             return False
         target_state = state
         if state.debrief is None:
@@ -506,17 +526,25 @@ class AppEngine:
             return False
         write_path: Optional[Path] = None if env_enabled else target
         try:
-            written = record_settlement(write_path, row)
+            written = record_settlement(write_path, row, upsert=is_update)
         except Exception as exc:
             LOG_BUFFER.append("SETTLE", f"写入战报失败 {target}: {exc}")
             written = False
         if written:
             self._settlement_recorded = True
+            self._settlement_best_sig = sig
+            if gt.is_complete and len(gt.player_pnls or {}) >= 2:
+                self._settlement_recorded_complete = True
             self._pending_settlement_row = None
             self._pending_settlement_match_id = None
-            LOG_BUFFER.append(
-                "SETTLE", f"已写入战报 {target} (match_id={self._match_id})"
-            )
+            if not is_update:
+                LOG_BUFFER.append(
+                    "SETTLE", f"已写入战报 {target} (match_id={self._match_id})"
+                )
+            elif gt.is_complete:
+                LOG_BUFFER.append(
+                    "SETTLE", f"已更新完整战报 {target} (match_id={self._match_id})"
+                )
             return True
         self._pending_settlement_row = row
         self._pending_settlement_match_id = self._match_id
@@ -557,6 +585,48 @@ class AppEngine:
                 f"(match_id={self._match_id})",
             )
 
+    def _log_ppg_shadow(self, state: MatchState, advice: Optional[dict]) -> None:
+        if not state.in_auction or not isinstance(advice, dict):
+            return
+        ppg = None
+        for key in ("final_bid", "clue_auction", "clue_buy", "snipe"):
+            sec = advice.get(key)
+            if isinstance(sec, dict) and isinstance(sec.get("ppg_shadow"), dict):
+                cand = sec["ppg_shadow"]
+                if cand.get("action") and (key != "final_bid" or sec.get("action") != "wait"):
+                    ppg = cand
+                    break
+        if not isinstance(ppg, dict) or not ppg.get("action"):
+            return
+        sig = (
+            self._match_id,
+            int(state.round_num or 0),
+            str(state.phase or ""),
+            str(ppg.get("kind") or ""),
+            str(ppg.get("action") or ""),
+            ppg.get("card_index"),
+            ppg.get("target_bid"),
+        )
+        if sig == self._last_ppg_log_sig:
+            return
+        self._last_ppg_log_sig = sig
+        conf = ppg.get("confidence")
+        conf_txt = f" ({float(conf):.0%})" if conf is not None else ""
+        label = str(ppg.get("label") or ppg.get("action"))
+        extras = []
+        if ppg.get("est_value") is not None:
+            extras.append(f"修正估={int(ppg['est_value']):,}")
+        if ppg.get("target_bid") is not None and ppg.get("action") == "raise":
+            extras.append(f"目标={int(ppg['target_bid']):,}")
+        if ppg.get("s2_warning"):
+            extras.append(f"S2={ppg['s2_warning']}")
+        tail = f" · {' | '.join(extras)}" if extras else ""
+        LOG_BUFFER.append(
+            "PPG",
+            f"R{state.round_num or '?'} {state.phase or state.screen_type} | "
+            f"{ppg.get('kind') or 'policy'}: {label}{conf_txt}{tail}",
+        )
+
     def _publish_snapshot(
         self,
         state: MatchState,
@@ -587,6 +657,7 @@ class AppEngine:
             )
 
         self._track_trajectory(state, pred, advice)
+        self._log_ppg_shadow(state, advice)
 
         if state.in_auction and self._is_final_phase(state) and pred is not None:
             self._final_prediction = pred
@@ -596,7 +667,7 @@ class AppEngine:
             self._last_debrief_state = state.model_copy(deep=True)
             if (
                 self._debrief_has_result(state.debrief)
-                and not self._settlement_recorded
+                and not self._settlement_recorded_complete
             ):
                 self._write_settlement(state, pred, advice, fallback=False)
 

@@ -15,9 +15,9 @@
   }
   .hud {
     width: 100%;
-    height: 94px;
+    height: 116px;
     display: grid;
-    grid-template-rows: 31px 39px 24px;
+    grid-template-rows: 31px 39px 24px 22px;
     background: linear-gradient(160deg, rgba(12,15,19,.94), rgba(8,10,13,.90));
     border: 1px solid #2b3139;
     border-radius: 5px;
@@ -121,6 +121,26 @@
   }
   .snipe.on { color: #0b0e12; background: #fbbf24; border-color: #fbbf24; font-weight: 700; }
   .snipe[hidden] { display: none; }
+  .row4 {
+    display: flex; align-items: center; gap: 6px; padding: 0 8px; min-width: 0;
+    border-top: 1px solid #242a31; background: rgba(56,189,248,.06);
+  }
+  .row4.diff { background: rgba(251,191,36,.10); }
+  .row4.bad { background: rgba(239,68,68,.07); }
+  .ppg-tag {
+    flex: 0 0 auto; font-size: 9px; font-weight: 700; padding: 1px 5px;
+    border-radius: 2px; white-space: nowrap; color: #38bdf8;
+    border: 1px solid rgba(56,189,248,.45); background: rgba(56,189,248,.14);
+  }
+  .row4.diff .ppg-tag { color: #fbbf24; border-color: rgba(251,191,36,.55); background: rgba(251,191,36,.16); }
+  .row4.bad .ppg-tag { color: #f87171; border-color: rgba(239,68,68,.5); background: rgba(239,68,68,.14); }
+  .ppg-text {
+    flex: 1 1 auto; min-width: 0; font-size: 9.5px; font-weight: 600;
+    color: #e0f2fe; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .row4.diff .ppg-text { color: #fef3c7; }
+  .row4.idle .ppg-tag { color: #94a3b8; border-color: rgba(148,163,184,.3); background: rgba(148,163,184,.1); }
+  .row4.idle .ppg-text { color: #94a3b8; font-weight: 400; }
 </style>
 </head>
 <body>
@@ -144,6 +164,10 @@
     <span class="act-text" id="actText">等待进入拍卖</span>
     <span class="act-tail" id="actTail"></span>
     <span class="snipe" id="snipe" hidden></span>
+  </div>
+  <div class="row4 idle" id="ppgRow">
+    <span class="ppg-tag" id="ppgTag">PPG v5</span>
+    <span class="ppg-text" id="ppgText">等待进入拍卖阶段后生成模型影子建议</span>
   </div>
 </div>
 
@@ -341,6 +365,46 @@ function renderAction(st, advice, pred) {
     snipeEl.hidden = true;
     snipeEl.textContent = "";
     snipeEl.title = "";
+  }
+
+  const ppgRow = document.getElementById("ppgRow");
+  const ppgTag = document.getElementById("ppgTag");
+  const ppgText = document.getElementById("ppgText");
+  let ppg = null;
+  let mainAct = "";
+  if (st.in_auction && advice) {
+    const fb = advice.final_bid || {};
+    const ca = advice.clue_auction || {};
+    const cb = advice.clue_buy || {};
+    if (sn && (sn.triggered || sn.decision === "triggered") && sn.ppg_shadow) {
+      ppg = sn.ppg_shadow; mainAct = "wait";
+    } else if (fb.action && fb.action !== "wait" && fb.ppg_shadow) {
+      ppg = fb.ppg_shadow; mainAct = fb.action;
+    } else if ((ca.action === "bid" || ca.action === "pass" || ca.action === "locked") && ca.ppg_shadow) {
+      ppg = ca.ppg_shadow; mainAct = ca.action;
+    } else if ((cb.action === "buy" || cb.action === "skip") && cb.ppg_shadow) {
+      ppg = cb.ppg_shadow; mainAct = cb.action;
+    } else if (sn && sn.ppg_shadow) {
+      ppg = sn.ppg_shadow; mainAct = sn.should_snipe ? "snipe" : "wait";
+    }
+  }
+  if (ppg && ppg.action) {
+    const pAct = String(ppg.action);
+    const diverged = !!(mainAct && pAct && mainAct !== pAct && !(mainAct === "locked" && pAct === "pass"));
+    ppgRow.className = "row4" + (diverged || ppg.guard_triggered ? " diff" : (["abandon", "skip", "pass"].includes(pAct) ? " bad" : ""));
+    ppgTag.textContent = diverged ? "PPG 分歧" : "PPG v5";
+    const conf = ppg.confidence != null ? ` (${Math.round(Number(ppg.confidence) * 100)}%)` : "";
+    const lbl = ppg.guard_triggered ? "护栏禁拍·弃权" : (ppg.label || ACTION_LABELS[pAct] || pAct);
+    const extras = [];
+    if (ppg.est_value != null) extras.push(`修正估 ${wan(ppg.est_value)}`);
+    if (ppg.s2_warning === "overestimate") extras.push("⚠S2疑高估");
+    else if (ppg.s2_warning === "underestimate") extras.push("⚠S2疑低估");
+    if (diverged) extras.push("⚡与主建议分歧");
+    ppgText.textContent = `${lbl}${conf}${extras.length ? " · " + extras.join(" · ") : ""}`;
+  } else {
+    ppgRow.className = "row4 idle";
+    ppgTag.textContent = "PPG v5";
+    ppgText.textContent = st.in_auction ? "当前帧暂无 PPG 模型输出" : "等待进入拍卖阶段后生成模型影子建议";
   }
 }
 

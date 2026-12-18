@@ -755,15 +755,16 @@ class ControlBoxApp:
     # ---------- 交互回调 ----------
 
     def _save_flags(self) -> None:
-        self.cfg["display_mode"] = "dual" if "双屏" in self.mode_var.get() else "single"
-        self.cfg["hud_enabled"] = bool(self.hud_var.get())
-        self.cfg["auto_capture"] = bool(self.auto_var.get())
-        self.cfg["log_to_file"] = bool(self.log_var.get())
-        self.cfg["save_settlements"] = bool(self.settle_var.get())
-        self.cfg["lan_access"] = bool(self.lan_var.get())
+        fresh = load_config()
+        fresh["display_mode"] = "dual" if "双屏" in self.mode_var.get() else "single"
+        fresh["hud_enabled"] = bool(self.hud_var.get())
+        fresh["auto_capture"] = bool(self.auto_var.get())
+        fresh["log_to_file"] = bool(self.log_var.get())
+        fresh["save_settlements"] = bool(self.settle_var.get())
+        fresh["lan_access"] = bool(self.lan_var.get())
         if hasattr(self, "pair_switch_var"):
-            self.cfg["lan_pairing_required"] = bool(self.pair_switch_var.get())
-        self.cfg = save_config(self.cfg)
+            fresh["lan_pairing_required"] = bool(self.pair_switch_var.get())
+        self.cfg = save_config(fresh)
 
     def _on_display_mode_changed(self, value: str) -> None:
         if "双屏" in value:
@@ -788,7 +789,7 @@ class ControlBoxApp:
         LOG_BUFFER.set_file_logging(enabled)
         self._save_flags()
         if enabled:
-            path = LOG_BUFFER.log_path()
+            path = LOG_BUFFER.log_path
             if path is None:
                 LOG_BUFFER.append(
                     "LOG", "磁盘运行日志开启失败：无法创建 playtest/logs 目录"
@@ -801,7 +802,7 @@ class ControlBoxApp:
     def _log_storage_paths(self) -> None:
         """Print the real on-disk targets instead of only a toggle label."""
         if bool(self.cfg.get("log_to_file", False)):
-            path = LOG_BUFFER.log_path()
+            path = LOG_BUFFER.log_path
             if path is not None:
                 LOG_BUFFER.append("LOG", f"磁盘运行日志完整路径: {path}")
         if bool(self.cfg.get("save_settlements", False)):

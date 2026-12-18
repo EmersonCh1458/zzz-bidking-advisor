@@ -47,7 +47,12 @@ from .policy import (
     should_snipe,
     summarize_outline_risk,
 )
-from .ppg_policy import predict_final_bid_shadow
+from .ppg_policy import (
+    predict_auction_shadow,
+    predict_buy_shadow,
+    predict_final_bid_shadow,
+    predict_snipe_shadow,
+)
 
 VENUE_LABELS = {"dazhong": "大众场", "xingui": "新贵场", "fuhao": "富豪场"}
 SNIPE_DECISION_LABELS = {
@@ -664,8 +669,20 @@ def advise_clue_buy(
             "reason": "当前没有可购买的个人线索卡",
             "offers": [],
             "expected_gain": 0.0,
+            "ppg_shadow": None,
             **_route_fields(route, jev_result),
         }
+
+    try:
+        ppg_buy_shadow = predict_buy_shadow(
+            state,
+            prediction,
+            econ,
+            offers=cards,
+            is_free=bool(getattr(cons, "free_clues_total", 0)),
+        )
+    except Exception:
+        ppg_buy_shadow = None
 
     scored: List[Dict[str, Any]] = []
     for offer in cards:
@@ -737,6 +754,7 @@ def advise_clue_buy(
             "reason": "所有线索均被角色硬约束过滤（如挽昼 4★+）",
             "offers": [_public_offer(row) for row in scored],
             "expected_gain": 0.0,
+            "ppg_shadow": ppg_buy_shadow,
             **_route_fields(route, jev_result),
         }
 
@@ -755,6 +773,7 @@ def advise_clue_buy(
         "expected_gain": round(best["expected_gain"], 1),
         "net_gain": round(best["net"], 1),
         "offers": [_public_offer(row) for row in scored],
+        "ppg_shadow": ppg_buy_shadow,
         **_route_fields(route, jev_result),
     }
 
@@ -806,8 +825,19 @@ def advise_clue_auction(
             "card_index": None,
             "max_wtp": 0,
             "reason": "当前没有拍卖线索卡",
+            "ppg_shadow": None,
             **_route_fields(route, jev_result),
         }
+
+    try:
+        ppg_auction_shadow = predict_auction_shadow(
+            state,
+            prediction,
+            econ,
+            offers=cards or [target],
+        )
+    except Exception:
+        ppg_auction_shadow = None
 
     current_high = int(target.current_bid or target.high_bid or 0)
     next_bid_raw = int(target.next_bid or target.price or 0)
@@ -915,6 +945,7 @@ def advise_clue_auction(
         "reason": reason,
         "locked": target.locked,
         "system1_snipe_prob": s1_snipe_prob,
+        "ppg_shadow": ppg_auction_shadow,
         **_route_fields(route, jev_result),
     }
 
@@ -1031,6 +1062,7 @@ def build_advice(
             "card_index": None,
             "reason": "未识别到个人线索购买卡",
             "offers": [],
+            "ppg_shadow": None,
         }
     )
     if auction_offers:
@@ -1075,6 +1107,7 @@ def build_advice(
             "card_index": None,
             "max_wtp": 0,
             "reason": "未识别到拍卖线索卡",
+            "ppg_shadow": None,
         }
     final = (
         advise_final_bid(
@@ -1103,12 +1136,14 @@ def build_advice(
             "card_index": None,
             "reason": settlement_note,
             "offers": [],
+            "ppg_shadow": None,
         }
         clue_auction = {
             "action": "wait",
             "card_index": None,
             "max_wtp": 0,
             "reason": settlement_note,
+            "ppg_shadow": None,
         }
 
     intel = infer_opponent_info(state.players, max(1, state.round_num))
@@ -1218,6 +1253,11 @@ def build_advice(
                 "recommended_bid_fair": recommended_cap,
                 **snipe_decision_label(decision),
             }
+        try:
+            snipe_ppg_shadow = predict_snipe_shadow(state, prediction, econ)
+        except Exception:
+            snipe_ppg_shadow = None
+        snipe["ppg_shadow"] = snipe_ppg_shadow
 
     blockers: List[str] = []
     if profile and cons.notes:
@@ -1439,8 +1479,10 @@ def build_settlement_record(
     }
 
 
-def record_settlement(path: Optional[Path], row: Dict[str, Any]) -> bool:
-    """Append one JSONL settlement record.
+def record_settlement(
+    path: Optional[Path], row: Dict[str, Any], *, upsert: bool = False
+) -> bool:
+    """Append one JSONL settlement record (or replace matching match_id if upsert=True).
 
     No-op unless an explicit path or ZZZ_SETTLEMENT_LOG is configured.
     """
@@ -1453,6 +1495,26 @@ def record_settlement(path: Optional[Path], row: Dict[str, Any]) -> bool:
     target.parent.mkdir(parents=True, exist_ok=True)
     record = dict(row)
     record.setdefault("recorded_at", time.strftime("%Y-%m-%dT%H:%M:%S"))
+    serialized = json.dumps(record, ensure_ascii=False)
+    match_id = record.get("match_id")
+    if upsert and match_id and target.exists():
+        lines = target.read_text(encoding="utf-8").splitlines()
+        replaced = False
+        for idx in range(len(lines) - 1, -1, -1):
+            line = lines[idx].strip()
+            if not line:
+                continue
+            try:
+                existing = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(existing, dict) and existing.get("match_id") == match_id:
+                lines[idx] = serialized
+                replaced = True
+                break
+        if replaced:
+            target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return True
     with target.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        handle.write(serialized + "\n")
     return True

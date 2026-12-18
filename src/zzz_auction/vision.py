@@ -101,6 +101,7 @@ from .ocr_parsers import (  # noqa: F401 - public re-export surface
     parse_debrief_texts,
     parse_final_bid_texts,
     parse_offer_text,
+    parse_signed_value,
     parse_category as _parse_category,
     parse_quality as _parse_quality,
     parse_seconds as _parse_seconds,
@@ -696,11 +697,12 @@ class BoardVisionParser(BoardGridMixin):
         min_pixels: int = 6,
         min_height: int = 9,
         max_height: int = 42,
+        thresh: int = 105,
     ) -> List[Tuple[int, int, int]]:
         sub = gray[max(0, y0) : min(REF_H, y1), max(0, x0) : min(REF_W, x1)]
         if sub.size == 0:
             return []
-        mask = (sub > 105).sum(axis=1) >= min_pixels
+        mask = (sub > thresh).sum(axis=1) >= min_pixels
         bands: List[Tuple[int, int, int]] = []
         start = None
         for i, on in enumerate(mask):
@@ -753,20 +755,39 @@ class BoardVisionParser(BoardGridMixin):
         gray = cv2.cvtColor(f720, cv2.COLOR_BGR2GRAY)
         x0, y0, x1, y1 = roi
         bands = self._line_bands(gray, x0 + 4, y0 + 2, x1 - 4, y1 - 2)
+        band_x0, band_x1 = x0 + 4, x1 - 4
+        if not bands and (x1 - x0) > 350:
+            # Wide clue_log panels include bright metallic borders/tabs that
+            # saturate the 105 threshold; re-scan the inner text area at 145.
+            band_x0, band_x1 = x0 + 18, x1 - 18
+            bands = self._line_bands(
+                gray,
+                band_x0,
+                min(y1 - 8, y0 + 48),
+                band_x1,
+                y1 - 8,
+                thresh=145,
+            )
         entries: List[Tuple[float, float, str, float]] = []
         for by0, by1, _ in bands:
-            band = gray[max(0, by0 - 2) : by1 + 2, x0 + 4 : x1 - 4]
+            band = gray[max(0, by0 - 2) : by1 + 2, band_x0:band_x1]
             cols = np.where((band > 160).sum(axis=0) >= 2)[0]
             if cols.size:
-                left = max(x0 + 4, x0 + 4 + int(cols.min()) - 6)
-                right = min(x1 - 4, x0 + 4 + int(cols.max()) + 8)
+                left = max(band_x0, band_x0 + int(cols.min()) - 6)
+                right = min(band_x1, band_x0 + int(cols.max()) + 8)
             else:
-                left, right = x0 + 4, x1 - 4
+                left, right = band_x0, band_x1
             text = self._ocr_text_nodet(
                 frame_bgr, (left, by0 - 2, right, by1 + 2), scale=0.8
             )
             if text.strip():
                 entries.append((float(left), (by0 + by1) * 0.5, text.strip(), 1.0))
+        if not entries:
+            full_text = self._ocr_text_cached(
+                f"{key}.full", frame_bgr, roi, allow_det_fallback=True
+            )
+            if full_text.strip():
+                entries.append((float(x0), float(y0), full_text.strip(), 1.0))
         self._store_patch(key, entries)
         return entries
 
@@ -819,6 +840,16 @@ class BoardVisionParser(BoardGridMixin):
 
             box_text = amount("box_value")
             cost_text = amount("winner_cost")
+            profit_text = ""
+            if "winner_profit" in debrief:
+                p_roi = tuple(debrief["winner_profit"])
+                profit_text = self._ocr_text_cached(
+                    f"debrief.winner_profit.full.{int(frame_bgr.mean() * 1000)}",
+                    frame_bgr,
+                    p_roi,
+                    allow_det_fallback=True,
+                    scale=2.0,
+                )
             other_texts = self._ocr_debrief_pnls(
                 frame_bgr, tuple(debrief["other_players_pnl"])
             )
@@ -839,7 +870,7 @@ class BoardVisionParser(BoardGridMixin):
                 winner_name,
                 box_text,
                 cost_text,
-                "",
+                profit_text,
                 other_texts,
                 quality_counts=counts,
                 quality_counts_confidence=confidence,
@@ -1550,9 +1581,15 @@ class BoardVisionParser(BoardGridMixin):
                 row.player = badge
                 row.is_self = False
                 row.player_verified = True
-        # Never mark an opponent as 1P merely because my OCR'd bid equals their
-        # amount: the 1P panel keeps the last valid leader amount on screen.
-        state.is_leading = bool(state.rankings and state.rankings[0].is_self)
+        leader_bid = max((int(r.bid or 0) for r in state.rankings), default=0)
+        not_confirmed = bool(re.search(r"确认", confirm_text or ""))
+        state.is_leading = bool(
+            leader_bid > 0
+            and state.rankings
+            and state.rankings[0].is_self
+            and int(state.rankings[0].bid or 0) > 0
+            and not not_confirmed
+        )
         state.must_raise = must_raise
         if must_raise:
             state.is_leading = False

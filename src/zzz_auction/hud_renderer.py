@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from PIL import Image, ImageDraw, ImageFont
 
 BASE_WIDTH = 356
-BASE_HEIGHT = 102
+BASE_HEIGHT = 124
 
 _Q_LABELS = {1: "C", 2: "B", 3: "A", 4: "S", 5: "Z"}
 _ACTION_LABELS = {
@@ -146,6 +146,49 @@ def _with_early_bid_cost_hint(
     return f"{tail} · {hint}" if tail else hint
 
 
+def _ppg_shadow_tag(ppg: Any) -> str:
+    """Format the compact early-stage PPG shadow tag (telemetry only)."""
+    if not isinstance(ppg, dict):
+        return ""
+    action = str(ppg.get("action") or "")
+    if not action:
+        return ""
+    kind = str(ppg.get("kind") or "")
+    if not kind:
+        if action in ("buy", "skip"):
+            kind = "buy"
+        elif action in ("bid", "pass"):
+            kind = "auction"
+        elif action in ("snipe", "wait"):
+            kind = "snipe"
+    card_index = ppg.get("card_index")
+    if kind == "buy":
+        label = (
+            f"买#{card_index}" if action == "buy" and card_index is not None else "跳过"
+        )
+    elif kind == "auction":
+        label = (
+            f"拍#{card_index}" if action == "bid" and card_index is not None else "让拍"
+        )
+    elif kind == "snipe":
+        label = "抢拍" if action == "snipe" else "观望"
+    else:
+        label = str(ppg.get("label") or action)
+    conf = ppg.get("confidence")
+    try:
+        conf_text = f" ({float(conf):.0%})" if conf is not None else ""
+    except (TypeError, ValueError):
+        conf_text = ""
+    return f"PPG影子: {label}{conf_text}"
+
+
+def _append_ppg_shadow(tail: str, ppg: Any) -> str:
+    tag = _ppg_shadow_tag(ppg)
+    if not tag:
+        return tail
+    return f"{tail} · {tag}" if tail else tag
+
+
 def _build_action(
     st: Dict[str, Any],
     advice: Optional[Dict[str, Any]],
@@ -201,6 +244,7 @@ def _build_action(
         if bid_cap is not None:
             tail_parts.append(f"建议上限 {wan(bid_cap)}")
         tail = " · ".join(tail_parts) if tail_parts else "守住估值上限 · 谨慎出价"
+        tail = _append_ppg_shadow(tail, snipe.get("ppg_shadow"))
         return (
             "warn",
             "抢拍已触发",
@@ -266,6 +310,7 @@ def _build_action(
             else ""
         )
         tail = _with_early_bid_cost_hint(tail, snipe, st)
+        tail = _append_ppg_shadow(tail, ca.get("ppg_shadow"))
         tone = "good" if ca_act == "bid" else ("warn" if ca_act == "locked" else "bad")
         tag = ("拍线索" if ca_act == "bid" else _ACTION_LABELS[ca_act]) + card
         return (tone, tag, str(ca.get("reason") or ""), tail)
@@ -280,10 +325,78 @@ def _build_action(
             else ""
         )
         tail = _with_early_bid_cost_hint(tail, snipe, st)
+        tail = _append_ppg_shadow(tail, cb.get("ppg_shadow"))
         tone = "good" if cb_act == "buy" else "bad"
         return (tone, _ACTION_LABELS[cb_act] + card, str(cb.get("reason") or ""), tail)
 
     return ("idle", "观望", "当前阶段无操作建议", "")
+
+
+def _extract_ppg_shadow_row(
+    st: Dict[str, Any], advice: Optional[Dict[str, Any]]
+) -> Tuple[str, str, str]:
+    """Return (tone, badge, detail_text) for the dedicated Row 4 PPG v5 bar."""
+    if not st.get("in_auction") or not isinstance(advice, dict):
+        return ("idle", "PPG v5", "等待进入拍卖阶段后生成模型影子建议")
+    sn = advice.get("snipe") or {}
+    phase = str(st.get("phase") or "")
+    snipe_triggered = (
+        bool(sn.get("triggered"))
+        or str(sn.get("decision") or "") == "triggered"
+        or "抢拍阶段" in phase
+    )
+    fb = advice.get("final_bid") or {}
+    ca = advice.get("clue_auction") or {}
+    cb = advice.get("clue_buy") or {}
+
+    ppg: Optional[Dict[str, Any]] = None
+    main_act = ""
+    if snipe_triggered and isinstance(sn.get("ppg_shadow"), dict):
+        ppg = sn["ppg_shadow"]
+        main_act = "wait"
+    elif fb.get("action") and fb.get("action") != "wait" and isinstance(fb.get("ppg_shadow"), dict):
+        ppg = fb["ppg_shadow"]
+        main_act = str(fb.get("action") or "")
+    elif ca.get("action") in ("bid", "pass", "locked") and isinstance(ca.get("ppg_shadow"), dict):
+        ppg = ca["ppg_shadow"]
+        main_act = str(ca.get("action") or "")
+    elif cb.get("action") in ("buy", "skip") and isinstance(cb.get("ppg_shadow"), dict):
+        ppg = cb["ppg_shadow"]
+        main_act = str(cb.get("action") or "")
+    elif isinstance(sn.get("ppg_shadow"), dict):
+        ppg = sn["ppg_shadow"]
+        main_act = "snipe" if sn.get("should_snipe") else "wait"
+
+    if not isinstance(ppg, dict) or not ppg.get("action"):
+        return ("idle", "PPG v5", "当前帧暂无 PPG 模型输出")
+
+    act = str(ppg.get("action") or "")
+    conf = ppg.get("confidence")
+    conf_str = f" ({float(conf):.0%})" if conf is not None else ""
+    label = str(ppg.get("label") or _ACTION_LABELS.get(act, act))
+    if ppg.get("guard_triggered"):
+        label = "护栏禁拍·弃权"
+    elif act == "raise" and ppg.get("increment"):
+        inc_w = int(ppg.get("increment") or 0) // 10000
+        if inc_w > 0:
+            label = f"加价 +{inc_w}万"
+    elif act in ("buy", "bid") and ppg.get("card_index") is not None:
+        label = f"{'买' if act == 'buy' else '拍'}线索 #{ppg['card_index']}"
+
+    diverged = bool(main_act and act and main_act != act and not (main_act == "locked" and act == "pass"))
+    parts = [f"{label}{conf_str}"]
+    if ppg.get("est_value") is not None:
+        parts.append(f"修正估 {wan(ppg['est_value'])}")
+    if ppg.get("s2_warning") == "overestimate":
+        parts.append("⚠S2疑高估")
+    elif ppg.get("s2_warning") == "underestimate":
+        parts.append("S2疑低估")
+    if diverged:
+        parts.append("⚡与主建议分歧")
+
+    tone = "diff" if diverged or ppg.get("guard_triggered") else ("bad" if act in ("abandon", "skip", "pass") else "cyan")
+    badge = "PPG 分歧" if diverged else "PPG v5"
+    return (tone, badge, " · ".join(parts))
 
 
 def render_hud_image(
@@ -571,7 +684,11 @@ def render_hud_image(
         )
 
     # ---------- Row 3 ----------
+    row3_h = px(28)
     y3 = row1_h + row2_h
+    y4 = y3 + row3_h
+    draw.line((1, y4, w - 2, y4), fill=(36, 42, 49, 255), width=1)
+
     tone, tag_txt, act_txt, tail_txt = _build_action(st, advice, cap, pred)
     tone_colors = {
         "good": ((61, 220, 132, 255), (61, 220, 132, 36), (61, 220, 132, 110)),
@@ -584,25 +701,48 @@ def render_hud_image(
     tx = px(8)
     tw = int(draw.textlength(tag_txt, font=f_tag)) + px(10)
     draw.rounded_rectangle(
-        (tx, y3 + px(5), tx + tw, h - px(5)),
+        (tx, y3 + px(4), tx + tw, y4 - px(4)),
         radius=px(2),
         fill=bg_c,
         outline=bd_c,
         width=1,
     )
-    draw.text((tx + px(5), y3 + px(7)), tag_txt, font=f_tag, fill=fg_c)
+    draw.text((tx + px(5), y3 + px(6)), tag_txt, font=f_tag, fill=fg_c)
     tx += tw + px(6)
 
-    tail_fit = _fit_text(draw, tail_txt, f_alert, px(155))
+    tail_fit = _fit_text(draw, tail_txt, f_alert, px(140))
     tail_w = int(draw.textlength(tail_fit, font=f_alert)) if tail_fit else 0
     act_fit = _fit_text(draw, act_txt, f_act, w - tx - tail_w - px(14))
-    draw.text((tx, y3 + px(6)), act_fit, font=f_act, fill=(232, 238, 245, 255))
+    draw.text((tx, y3 + px(5)), act_fit, font=f_act, fill=(232, 238, 245, 255))
     if tail_fit:
         draw.text(
-            (w - tail_w - px(8), y3 + px(7)),
+            (w - tail_w - px(8), y3 + px(6)),
             tail_fit,
             font=f_alert,
             fill=(147, 161, 179, 255),
         )
+
+    # ---------- Row 4: Dedicated PPG v5 Shadow ----------
+    ppg_tone, ppg_badge, ppg_text = _extract_ppg_shadow_row(st, advice)
+    ppg_colors = {
+        "cyan": ((56, 189, 248, 255), (56, 189, 248, 34), (56, 189, 248, 120), (224, 242, 254, 255)),
+        "diff": ((251, 191, 36, 255), (251, 191, 36, 40), (251, 191, 36, 150), (254, 243, 199, 255)),
+        "bad": ((248, 113, 113, 255), (239, 68, 68, 34), (239, 68, 68, 120), (254, 226, 226, 255)),
+        "idle": ((148, 163, 184, 255), (148, 163, 184, 20), (148, 163, 184, 60), (148, 163, 184, 255)),
+    }
+    p_fg, p_bg, p_bd, p_txt = ppg_colors.get(ppg_tone, ppg_colors["idle"])
+    px4 = px(8)
+    pw = int(draw.textlength(ppg_badge, font=f_intel)) + px(10)
+    draw.rounded_rectangle(
+        (px4, y4 + px(3), px4 + pw, h - px(4)),
+        radius=px(2),
+        fill=p_bg,
+        outline=p_bd,
+        width=1,
+    )
+    draw.text((px4 + px(5), y4 + px(4)), ppg_badge, font=f_intel, fill=p_fg)
+    px4 += pw + px(6)
+    ppg_fit = _fit_text(draw, ppg_text, f_intel, w - px4 - px(8))
+    draw.text((px4, y4 + px(4)), ppg_fit, font=f_intel, fill=p_txt)
 
     return img
