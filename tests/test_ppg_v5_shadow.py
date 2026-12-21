@@ -388,6 +388,70 @@ class AdvisorEarlyShadowTests(unittest.TestCase):
         self.assertIn("PPG影子: 抢拍 (54%)", snipe_tail)
         self.assertNotIn("先观察", f"{snipe_text}{snipe_tail}")
 
+    def test_pocket_topology_prunes_impossible_large_shapes(self) -> None:
+        from zzz_auction.catalog import CollectibleCatalog
+        from zzz_auction.models import BoardItem
+        from zzz_auction.predictor import AuctionPredictor
+
+        catalog = CollectibleCatalog()
+        # Checkerboard-like solid blocks leaving only 1x2 / 2x1 / 1x1 pockets (no 3x3, 3x4, 4x3 fits)
+        board_items = [
+            BoardItem(r0=r, c0=c, r1=r + 1, c1=c + 1, has_outline=True, quality=2)
+            for r in (0, 3, 6, 8)
+            for c in (0, 3, 6, 9)
+        ]
+        feasible = AuctionPredictor._feasible_unknown_shapes(board_items, catalog.items)
+        self.assertIsNotNone(feasible)
+        self.assertNotIn((3, 3), feasible)
+        self.assertNotIn((3, 4), feasible)
+        self.assertNotIn((4, 3), feasible)
+        self.assertIn((1, 2), feasible)
+
+    def test_final_shadow_clamps_est_value_to_floor(self) -> None:
+        import numpy as np
+
+        from zzz_auction.models import FinalBidState, MatchState, PredictionResult
+        from zzz_auction.policy import load_venue_economics
+        from zzz_auction.ppg_policy import PpgFinalPolicyEngine
+
+        class _NegBeliefSession:
+            def run(self, _outputs, _feeds):
+                logits = np.array([[2.0, 0.1, 0.1, 0.1, 0.1]], dtype=np.float32)
+                belief = np.array([[-1.2, 0.3, 0.3, 0.3, 0.0, 0.0, 0.0]], dtype=np.float32)
+                return logits, belief
+
+        engine = PpgFinalPolicyEngine(model_path=Path("nonexistent.onnx"))
+        engine._session = _NegBeliefSession()
+        engine._load_error = None
+        state = MatchState(
+            venue="xingui",
+            in_auction=True,
+            round_num=5,
+            final_bid_state=FinalBidState(remaining_bids=5),
+        )
+        pred = PredictionResult(
+            expected_total=700_000,
+            median_total=700_000,
+            p10=500_000,
+            p25=600_000,
+            p75=900_000,
+            p90=1_200_000,
+            known_min=450_000,
+            known_max=3_000_000,
+            known_expected=450_000,
+            unknown_expected=250_000,
+            estimated_total_cells=80,
+            revealed_cells=20,
+            unknown_cells=60,
+            recommended_bid_safe=500_000,
+            recommended_bid_fair=600_000,
+            simulations=1000,
+            effective_sample_size=500.0,
+        )
+        adv = engine.infer(state, pred, load_venue_economics("xingui"))
+        self.assertIsNotNone(adv)
+        self.assertEqual(adv.est_value, 450_000)
+
 
 if __name__ == "__main__":
     unittest.main()

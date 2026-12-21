@@ -685,11 +685,50 @@ class AuctionPredictor:
             return weights / total
         return np.full(len(items), 1.0 / len(items))
 
+    @staticmethod
+    def _feasible_unknown_shapes(
+        board_items: Sequence[BoardItem], catalog_items: Sequence[Collectible]
+    ) -> Optional[set]:
+        """Return (rows, cols) shapes that physically fit in at least one free pocket."""
+        if not board_items:
+            return None
+        free = np.ones((BOARD_ROWS, BOARD_COLS), dtype=bool)
+        for bi in board_items:
+            if bi.has_outline:
+                r0 = max(0, bi.r0)
+                r1 = min(BOARD_ROWS - 1, bi.r1)
+                c0 = max(0, bi.c0)
+                c1 = min(BOARD_COLS - 1, bi.c1)
+                if r0 <= r1 and c0 <= c1:
+                    free[r0 : r1 + 1, c0 : c1 + 1] = False
+            elif 0 <= bi.r0 < BOARD_ROWS and 0 <= bi.c0 < BOARD_COLS:
+                free[bi.r0, bi.c0] = False
+        if not bool(free.any()):
+            return None
+
+        unique_shapes = {(int(it.rows), int(it.cols)) for it in catalog_items}
+        feasible = set()
+        for h, w in unique_shapes:
+            if h <= 0 or w <= 0 or h > BOARD_ROWS or w > BOARD_COLS:
+                continue
+            fits = False
+            for r in range(BOARD_ROWS - h + 1):
+                for c in range(BOARD_COLS - w + 1):
+                    if bool(free[r : r + h, c : c + w].all()):
+                        fits = True
+                        break
+                if fits:
+                    break
+            if fits:
+                feasible.add((h, w))
+        return feasible or None
+
     def _build_unknown_pools(
         self,
         clues: AggregateClues,
         pruning: _Pruning,
         groups: Dict[Tuple[str, int], SmallGroup],
+        board_items: Optional[Sequence[BoardItem]] = None,
     ) -> _UnknownPools:
         constrained_q = {
             q
@@ -723,6 +762,17 @@ class AuctionPredictor:
             and it.category_id not in pruning.excluded_categories
             and not blocked_by_group(it)
         ]
+        feasible_shapes = (
+            self._feasible_unknown_shapes(board_items, unknown_pool)
+            if board_items
+            else None
+        )
+        if feasible_shapes:
+            topo_pruned = [
+                it for it in unknown_pool if (int(it.rows), int(it.cols)) in feasible_shapes
+            ]
+            if topo_pruned:
+                unknown_pool = topo_pruned
 
         quality_pools = {
             q: [it for it in unknown_pool if it.quality == q] for q in QUALITY_LABELS
@@ -842,7 +892,9 @@ class AuctionPredictor:
             raw, max_box_cells
         )
 
-        pools = self._build_unknown_pools(clues, pruning, groups)
+        pools = self._build_unknown_pools(
+            clues, pruning, groups, board_items=board_items
+        )
 
         if min_box_cells < max_box_cells:
             mode = min(max_box_cells, max(min_box_cells, OBSERVED_MODE_CELLS))

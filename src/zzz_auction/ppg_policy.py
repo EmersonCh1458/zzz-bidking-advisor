@@ -390,8 +390,8 @@ class PpgFinalPolicyEngine:
         b_vec = belief[0]
         debias_ratio = float(b_vec[0]) if b_vec.size >= 1 else 0.0
         debias_amt = debias_ratio * cap
-        est_value = int(round(ev + debias_amt))
         floor_value = int(round(float(prediction.known_min or 0.0)))
+        est_value = max(floor_value, int(round(ev + debias_amt)))
         opp_wtps = tuple(
             float(b_vec[i]) * cap if b_vec.size > i else 0.0 for i in (1, 2, 3)
         )
